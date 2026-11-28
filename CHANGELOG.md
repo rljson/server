@@ -30,6 +30,11 @@
   (per node `reads`, `rows`, `bytes`) and `hub`: what the hub answered because
   no peer could, counted by `PeerFirstIo` and `PeerFirstBs` through
   `creditHub`. `PeerReads.rowCount` counts the rows of an answer.
+- **A failed peer is asked again as soon as it shows it is up:** a node that
+  sends a ref, or that the hub names holder of the current ref it did not
+  hold before, is no longer skipped for the rest of `downMs`. A connection
+  refused while the peer's route was still starting kept every read of what
+  it then sent on the hub.
 
 ## [0.2.1]
 

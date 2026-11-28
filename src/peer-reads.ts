@@ -119,7 +119,8 @@ export interface PeerReadsOptions {
 
   /**
    * A peer that failed — refused, timed out, broke off — is skipped for this
-   * long. Default 30 000 ms.
+   * long, unless it shows sooner that it is up: by sending a ref, or by
+   * holding the current ref when the hub names it. Default 30 000 ms.
    */
   downMs?: number;
 
@@ -232,7 +233,8 @@ type Attempt<T> =
  * ({@link setHolders}); the other nodes of the site
  * ({@link PeerReadsOptions.siteNodes}). A read carries no ref, so the sources
  * are a hint. A wrong hint costs a quick "don't have it"; a peer that fails is
- * skipped for {@link PeerReadsOptions.downMs}.
+ * skipped for {@link PeerReadsOptions.downMs}, or until it sends a ref or the
+ * hub names it holder of the current ref it did not hold before.
  *
  * How they are asked: a small read asks the first few at once and takes the
  * first answer. A bulk read — rows by their hashes, a block — asks one peer,
@@ -369,13 +371,17 @@ export class PeerReads {
   // ...........................................................................
   /**
    * Records that a node sent a ref: it becomes a source for the next reads,
-   * and a connection to it is opened ahead of them.
+   * and a connection to it is opened ahead of them — also when it is down.
    * @param nodeId - The node that sent the ref.
    */
   noteSource(nodeId: string): void {
     if (this._closed || nodeId === this._options.nodeId) return;
     this._sources.delete(nodeId);
     this._sources.set(nodeId, Date.now());
+    // A node that just sent a ref is up and runs the route. A connection that
+    // failed before — while its route was still starting, say — must not keep
+    // it aside for the reads of what it sent.
+    this._down.delete(nodeId);
     void this._link(nodeId);
   }
 
@@ -397,7 +403,8 @@ export class PeerReads {
   /**
    * Takes the holders of the route as the hub named them: per node, the
    * newest ref it holds. Replaces what was known, and opens connections to
-   * the holders of the current ref ahead of the reads.
+   * the holders of the current ref ahead of the reads — also to one that is
+   * down, when it holds the current ref and did not hold it before.
    * @param holders - The holders, from a payload's `holders`.
    * @param ref - The ref the payload announced: the route's current state.
    */
@@ -406,6 +413,14 @@ export class PeerReads {
     const valid: RouteHolders = {};
     for (const [nodeId, held] of Object.entries(holders)) {
       if (typeof held === 'string' && held.length > 0) valid[nodeId] = held;
+    }
+    // A holder that reached the current ref since it was last named has been
+    // at work: its route runs, so a failure from before no longer counts. One
+    // that still holds what it held stays aside until `downMs` is over.
+    for (const [nodeId, held] of Object.entries(valid)) {
+      if (held === ref && this._holders[nodeId] !== held) {
+        this._down.delete(nodeId);
+      }
     }
     this._holders = valid;
     this._currentRef = ref;
@@ -821,6 +836,11 @@ export class PeerReads {
   // ...........................................................................
   /**
    * The open connection to a peer, opening it when needed.
+   *
+   * Callers decide whether a node may be asked: a read takes it from
+   * {@link _rankedSources}, which leaves out nodes that are down and has none
+   * after close; {@link setHolders} links ranked sources too, and
+   * {@link noteSource} clears the down mark first, on purpose.
    * @param nodeId - The peer.
    * @returns The connection, or undefined when it cannot be had.
    */
@@ -830,8 +850,6 @@ export class PeerReads {
 
     const opening = this._opening.get(nodeId);
     if (opening) return opening;
-
-    if (this._closed || this._isDown(nodeId)) return Promise.resolve(undefined);
 
     const next = this._open(nodeId).finally(() => this._opening.delete(nodeId));
     this._opening.set(nodeId, next);

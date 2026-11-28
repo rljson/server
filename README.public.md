@@ -986,7 +986,10 @@ B reads the ref's rows/blobs:
   changes, deletes and closing are refused. It serves under backpressure and
   a serving gate (`maxConcurrentServes`, default `SL_CLIENT_MAX_SERVES` or 4).
 - **A failing peer is skipped.** A timeout, a refused or broken connection
-  counts as a failure; the peer is skipped for `downMs`. A connection that
+  counts as a failure; the peer is skipped for `downMs`, or until it sends a
+  ref or the hub names it holder of the current ref it did not hold before —
+  a connection refused while its route was still starting must not keep the
+  reads of what it then sends away from it. A connection that
   ends mid-read ends the read at once. A blob is read block by block, each
   block from a peer that holds it, otherwise from the hub — blocks are
   content-addressed, so a stream that loses its peer goes on from the hub
@@ -1036,7 +1039,7 @@ client.peerReads?.stats; // { hits, waits, misses, failures, bySource, hub }
 | `siteNodes`         | none     | The site's other nodes, asked after the holders; a `Node` passes its topology |
 | `maxConnections`    | 8        | Peer connections kept open; the least recently used goes    |
 | `idleMs`            | 60 000   | A peer connection unused this long is closed                |
-| `downMs`            | 30 000   | A failed peer is skipped this long                          |
+| `downMs`            | 30 000   | A failed peer is skipped this long, unless it sends a ref or holds a new current ref first |
 
 The serving side is bounded per member (`ClientRoute`/`WorkerRoute` option
 `serve`: `maxConcurrentServes`, `backpressure`).

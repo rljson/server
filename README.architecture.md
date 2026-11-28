@@ -309,8 +309,10 @@ Three rules carry the design:
 
 Bounds: a read waits at most `timeoutMs` for the peers (blob chunks
 `blobTimeoutMs`); a peer that times out, refuses or breaks off is skipped for
-`downMs`; a connection that ends mid-read ends the read at once; a blob stream
-that loses its peer finishes from the hub at the same offset.
+`downMs`, or until it sends a ref or the hub names it holder of the current
+ref it did not hold before; a connection that ends mid-read ends the read at
+once; a blob stream that loses its peer finishes from the hub at the same
+offset.
 
 ### 4. BaseNode (shared helper)
 

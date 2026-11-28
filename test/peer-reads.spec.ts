@@ -324,7 +324,7 @@ describe('PeerReads', () => {
       expect(r.connectedPeers).toEqual([]);
     });
 
-    it('opens no connection to a node that is down', async () => {
+    it('tries a node that is down again: it just sent a ref', async () => {
       const r = createReads();
 
       r.noteSource('unreachable');
@@ -332,7 +332,30 @@ describe('PeerReads', () => {
       r.noteSource('unreachable');
       await flush();
 
-      expect(network.connects).toEqual(['unreachable']);
+      expect(network.connects).toEqual(['unreachable', 'unreachable']);
+    });
+
+    it('reads from a node that failed before as soon as it sends a ref', async () => {
+      // A peer whose route was still starting failed the first connection.
+      // The ref it sends later shows it is up: its rows are read from it at
+      // once, not only after downMs.
+      const a = await createPeer('a', [{ a: 'x', b: 1 }]);
+      a.silent = true;
+      addPeers(a);
+      const r = createReads({ timeoutMs: 50, downMs: 30_000 });
+
+      r.noteSource('a');
+      await flush();
+      const read = r.readRows(allRows);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await read).toBeUndefined();
+      expect(r.sources).toEqual([]);
+
+      a.silent = false;
+      r.noteSource('a');
+      expect(await r.readRows(allRows)).toEqual(await a.io.readRows(allRows));
+      expect(network.connects).toEqual(['a', 'a']);
+      expect(r.stats).toMatchObject({ hits: 1, misses: 1, failures: 1 });
     });
 
     it('makes a node that sends again the newest source', async () => {
@@ -350,6 +373,50 @@ describe('PeerReads', () => {
 
       expect(a.asked).toEqual(['readRows']);
       expect(b.asked).toEqual(['readRows']);
+    });
+  });
+
+  // ...........................................................................
+  describe('setHolders(holders, ref)', () => {
+    it('tries a holder that is down again once the hub names it with the new ref', async () => {
+      const r = createReads();
+      r.setHolders({ a: 'ref-1' }, 'ref-1');
+      await flush();
+      expect(r.sources).toEqual([]);
+
+      addPeers(await createPeer('a'));
+      r.setHolders({ a: 'ref-2' }, 'ref-2');
+      await flush();
+
+      expect(network.connects).toEqual(['a', 'a']);
+      expect(r.connectedPeers).toEqual(['a']);
+      expect(r.sources).toEqual(['a']);
+    });
+
+    it('keeps a holder aside that still holds what it held', async () => {
+      const r = createReads();
+      r.setHolders({ a: 'ref-1' }, 'ref-1');
+      await flush();
+
+      addPeers(await createPeer('a'));
+      r.setHolders({ a: 'ref-1' }, 'ref-1');
+      await flush();
+
+      expect(network.connects).toEqual(['a']);
+      expect(r.sources).toEqual([]);
+    });
+
+    it('keeps a holder of an older ref aside', async () => {
+      const r = createReads();
+      r.setHolders({ a: 'ref-1' }, 'ref-1');
+      await flush();
+
+      addPeers(await createPeer('a'));
+      r.setHolders({ a: 'ref-2' }, 'ref-3');
+      await flush();
+
+      expect(network.connects).toEqual(['a']);
+      expect(r.sources).toEqual([]);
     });
   });
 
