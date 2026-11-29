@@ -16,9 +16,10 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
   deliberately ignores it. Never spell the event name out here.
 - **Every head is said on its own (ONE-538).** With `headOf`, the bootstrap,
   its heartbeat and the beacon send one payload per head, oldest first, each
-  with that head's `o`, `p`, `stamp` and the `seq` its head last changed at.
-  Never fold heads into one payload, and never let a ref retire another
-  head's ref: a client that missed one head would not hear of it again.
+  with that head's `o`, `p`, `stamp`, the `seq` its head last changed at and
+  the holders of that head. Never fold heads into one payload, and never let
+  a ref retire another head's ref or holder: a client that missed one head
+  would not hear of it again.
 
 ## Peer reads (ONE-454)
 
