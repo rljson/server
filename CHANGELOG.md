@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Several heads on one route
+
+- **`ServerOptions.headOf`** names the head a ref belongs to, for a route
+  that carries several independent histories. The server holds the latest
+  ref of every head. The bootstrap, its heartbeat and the state beacon say
+  every head held, the one that changed last at the end, each with its own
+  origin, predecessors, stamp and count of distinct states.
+- A ref replaces the one of its own head only, and a ref that a later one
+  of its own head replaced is relayed again when it returns.
+- `seedLatestRef` seeds the head of its ref when no client has set it.
+  `latestRef` is the ref that changed a head last.
+- Without `headOf`, every ref belongs to one head, as before.
+
 ### The rljson DNA 0.4.0: docs language first, no prompts hook
 
 - `@rljson/dna-rljson` 0.4.0, on dna-gg 2.0: the guides and templates of the

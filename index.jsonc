@@ -16,7 +16,7 @@
     "star sync: refs flow through the hub, data is pulled on demand",
     "a node's whole lifecycle: election, hub service, route members, workers",
     "hub load: peer reads from the sending node, bounded, read-only, one hop; blobs as blocks",
-    "sync protocol on the hub: ACK, gap-fill, stamps, bootstrap, state beacon, backpressure"
+    "sync protocol on the hub: ACK, gap-fill, stamps, bootstrap and state beacon for every head of a route, backpressure"
   ],
 
   // The repos this one depends on and the repos depending on it.
@@ -34,7 +34,7 @@
     // "<repo-b>": "why / API"
     "usedBy": {
       "fs-agent": "Client (io/bs/socket) for file sync",
-      "mongo-agent": "Client for collection sync",
+      "mongo-agent": "Client for collection sync; Server in its mesh tests, with headOf",
       "cos-one-client": "Node (port transport, hub stores, members), Server, Client"
     }
   }

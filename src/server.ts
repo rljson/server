@@ -64,6 +64,45 @@ export const GAP_FILL_BATCH_SIZE = 200;
 
 export type SocketWithClientId = Socket & { __clientId?: string };
 
+/** What a server holds of one head: its latest ref, as its producer sent it. */
+interface HeldHead {
+  /** The latest ref. */
+  ref: string;
+
+  /**
+   * Origin of whoever produced {@link ref}.
+   *
+   * The bootstrap used to announce itself as `__server__`, which is true about
+   * the messenger and useless about the message: a client receiving its own
+   * state back could not tell, applied it over a newer local edit, and
+   * destroyed that edit. `@rljson/fs-agent` works around it by remembering the
+   * last ref it sent, which only recognises the most recent one.
+   *
+   * Naming the originator lets the receiving connector's own self-filter do the
+   * job properly, for every ref rather than the latest.
+   */
+  origin?: string;
+
+  /**
+   * What {@link ref} declared it descends from, as its producer sent it.
+   *
+   * The heartbeat is the only thing that reaches a client which lost a
+   * message, and without ancestry it cannot answer the one question such a
+   * client has to ask: *is the hub ahead of me, or is it holding a state I
+   * already left?* Refs are content hashes, so both look like "a ref I have
+   * seen before" — and guessing wrong either loses a deletion or brings a
+   * deleted file back. Forwarding the producer's own predecessors lets the
+   * receiver decide from the history instead of from the hash.
+   */
+  predecessors?: string[];
+
+  /** The stamp {@link ref} was relayed with. */
+  stamp?: RefStamp;
+
+  /** The count of distinct states at which {@link ref} became the head's ref. */
+  seq: number;
+}
+
 /**
  * Options for the Server constructor.
  */
@@ -90,6 +129,20 @@ export interface ServerOptions {
    * which is what `@rljson/fs-agent`'s anti-entropy needs, and all it needs.
    */
   stateBeaconMs?: number;
+  /**
+   * Names the head a ref belongs to, for a route that carries several
+   * independent histories.
+   *
+   * The server holds the latest ref of every head: a ref replaces the one of
+   * its own head and no other, and the bootstrap, its heartbeat and the state
+   * beacon say every head held, the oldest first. Each announcement carries
+   * the count of distinct states at which its head last changed, so a repeat
+   * still reads as one.
+   *
+   * Omitted, every ref of the route belongs to one head — the route's latest
+   * ref, as before.
+   */
+  headOf?: (ref: string) => string;
   /**
    * Per-consumer flow control for served reads. Omit for the defaults; the
    * hub's off-heap send queue is what this bounds.
@@ -353,37 +406,14 @@ export class Server extends BaseNode {
   // Archival hook (EventHub etc.)
   private _onRefArrived?: ServerOptions['onRefArrived'];
   private readonly _stamper?: RefStamper;
-  /** The stamp {@link _latestRef} was relayed with, keyed by that ref. */
-  private _latestRefStamp?: { ref: string; stamp: RefStamp };
 
   // Bootstrap state
+  /** The ref that changed a head last, of any head. */
   private _latestRef: string | undefined;
-  /**
-   * Origin of whoever produced {@link _latestRef}.
-   *
-   * The bootstrap used to announce itself as `__server__`, which is true about
-   * the messenger and useless about the message: a client receiving its own
-   * state back could not tell, applied it over a newer local edit, and
-   * destroyed that edit. `@rljson/fs-agent` works around it by remembering the
-   * last ref it sent, which only recognises the most recent one.
-   *
-   * Naming the originator lets the receiving connector's own self-filter do the
-   * job properly, for every ref rather than the latest.
-   */
-  private _latestRefOrigin: string | undefined;
-
-  /**
-   * What {@link _latestRef} declared it descends from, as its producer sent it.
-   *
-   * The heartbeat is the only thing that reaches a client which lost a
-   * message, and without ancestry it cannot answer the one question such a
-   * client has to ask: *is the hub ahead of me, or is it holding a state I
-   * already left?* Refs are content hashes, so both look like "a ref I have
-   * seen before" — and guessing wrong either loses a deletion or brings a
-   * deleted file back. Forwarding the producer's own predecessors lets the
-   * receiver decide from the history instead of from the hash.
-   */
-  private _latestRefPredecessors: string[] | undefined;
+  /** See {@link ServerOptions.headOf}. */
+  private readonly _headOf: (ref: string) => string;
+  /** Every head this server holds, by its name. */
+  private readonly _heads = new Map<string, HeldHead>();
 
   /**
    * Identity this server announces under, stable for its lifetime.
@@ -478,6 +508,7 @@ export class Server extends BaseNode {
     this._healthCheckMaxStrikes = options?.healthCheckMaxStrikes ?? 3;
     this._onRefArrived = options?.onRefArrived;
     this._stamper = options?.stamp ? new RefStamper(options.stamp) : undefined;
+    this._headOf = options?.headOf ?? (() => '');
 
     // Sync protocol initialization
     this._syncConfig = options?.syncConfig;
@@ -1039,21 +1070,30 @@ export class Server extends BaseNode {
         // Suppression is meant to stop a ref echoing around the mesh while it
         // is current, which the just-added `ref` still does. The one it
         // replaces no longer describes anything, so letting it through again
-        // is news, not an echo.
-        if (this._latestRef && this._latestRef !== ref) {
-          this._multicastedRefsCurrent.delete(this._latestRef);
-          this._multicastedRefsPrevious.delete(this._latestRef);
+        // is news, not an echo. A ref replaces the one of its own head only.
+        const name = this._headOf(ref);
+        const held = this._heads.get(name);
+        if (held && held.ref !== ref) {
+          this._multicastedRefsCurrent.delete(held.ref);
+          this._multicastedRefsPrevious.delete(held.ref);
         }
 
-        // Track latest ref for bootstrap, and WHO produced it — see
-        // `_latestRefOrigin`.
-        if (this._latestRef !== ref) this._announceSeq++;
-        this._latestRef = ref;
-        this._latestRefOrigin = (payload as { o?: string })?.o;
+        // Track the head for bootstrap, and WHO produced it — see
+        // `HeldHead.origin`.
+        const same = held?.ref === ref;
+        if (!same) this._announceSeq++;
         const predecessors = (payload as { p?: unknown })?.p;
-        this._latestRefPredecessors = Array.isArray(predecessors)
-          ? predecessors.filter((r): r is string => typeof r === 'string')
-          : undefined;
+        const head: HeldHead = {
+          ref,
+          origin: (payload as { o?: string })?.o,
+          predecessors: Array.isArray(predecessors)
+            ? predecessors.filter((r): r is string => typeof r === 'string')
+            : undefined,
+          stamp: same ? held.stamp : undefined,
+          seq: same ? held.seq : this._announceSeq,
+        };
+        this._heads.set(name, head);
+        this._latestRef = ref;
 
         const p = payload as any;
 
@@ -1080,7 +1120,7 @@ export class Server extends BaseNode {
         const relayed: ConnectorPayload = stamp
           ? { ...sourced, stamp }
           : sourced;
-        if (stamp) this._latestRefStamp = { ref, stamp };
+        if (stamp) head.stamp = stamp;
         if (this._stamper && stamp) {
           // Fan-out skips the sender, so it is told its stamp here.
           downA.emit(this._events.stamp, { r: ref, stamp });
@@ -1328,7 +1368,7 @@ export class Server extends BaseNode {
   }
 
   /**
-   * Returns the latest ref tracked by the server (for bootstrap / diagnostics).
+   * The ref that changed a head last, of any head (for diagnostics).
    */
   get latestRef(): string | undefined {
     return this._latestRef;
@@ -1341,14 +1381,15 @@ export class Server extends BaseNode {
    * @param ref - The ref to seed as the latest known state.
    */
   seedLatestRef(ref: string): void {
-    // Only seed if no client push has already set _latestRef.
+    // Only seed a head no client push has already set.
     // During hub transitions a fast client may push before the new hub
     // finishes its own storeInDb + seedLatestRef.  Overwriting with the
     // seed would clobber the client's more-recent tree.
-    if (!this._latestRef) {
-      this._latestRef = ref;
-      this._latestRefPredecessors = undefined;
+    const name = this._headOf(ref);
+    if (!this._heads.has(name)) {
       this._announceSeq++;
+      this._heads.set(name, { ref, seq: this._announceSeq });
+      this._latestRef ??= ref;
     }
     // Always mark the seeded ref as already-multicast so that stale
     // client re-sends of the same ref are deduplicated.
@@ -1430,58 +1471,61 @@ export class Server extends BaseNode {
    *
    * Falls back to the server for a ref the server itself seeded, so the field
    * is never absent and a receiver always has something to compare against.
-   * @param ref - The ref being announced.
+   * @param head - The head being announced.
    * @returns The payload both bootstrap paths send.
    */
-  private _bootstrapPayload(ref: string): ConnectorPayload {
+  private _bootstrapPayload(head: HeldHead): ConnectorPayload {
     const payload: ConnectorPayload = {
-      o: this._latestRefOrigin ?? '__server__',
-      r: ref,
+      o: head.origin ?? '__server__',
+      r: head.ref,
       c: this._announceId,
-      seq: this._announceSeq,
+      seq: head.seq,
     };
     // Only when the producer declared any: an absent field and an empty one
     // mean the same thing to a receiver, and the absent one keeps a seeded
     // or ancestry-free announcement byte-identical to what it always was.
-    if (this._latestRefPredecessors?.length) {
-      payload.p = [...this._latestRefPredecessors];
+    if (head.predecessors?.length) {
+      payload.p = [...head.predecessors];
     }
-    if (this._latestRefStamp?.ref === ref) {
-      payload.stamp = this._latestRefStamp.stamp;
+    if (head.stamp) {
+      payload.stamp = head.stamp;
     }
     return payload;
   }
 
+  /**
+   * Every head this server holds, the one that changed last at the end — a
+   * receiver that keeps the newest announcement keeps the newest state.
+   * @returns The heads, oldest first.
+   */
+  private _heldHeads(): HeldHead[] {
+    return [...this._heads.values()].sort((a, b) => a.seq - b.seq);
+  }
+
   private _sendBootstrap(ioDown: SocketWithClientId) {
-    if (!this._latestRef) return;
-
-    const payload = this._bootstrapPayload(this._latestRef);
-
-    this._logger.info('Server.Bootstrap', 'Sending bootstrap ref', {
-      ref: this._latestRef,
-      to: ioDown.__clientId,
-    });
-
-    ioDown.emit(this._events.bootstrap, payload);
+    for (const head of this._heldHeads()) {
+      this._logger.info('Server.Bootstrap', 'Sending bootstrap ref', {
+        ref: head.ref,
+        to: ioDown.__clientId,
+      });
+      ioDown.emit(this._events.bootstrap, this._bootstrapPayload(head));
+    }
   }
 
   /**
-   * Broadcasts the latest ref to all connected clients as a heartbeat.
+   * Broadcasts every head to all connected clients as a heartbeat.
    * Each client's dedup pipeline will filter out refs it already has.
    */
   private _broadcastBootstrapHeartbeat() {
-    /* v8 ignore if -- @preserve */
-    if (!this._latestRef) return;
-
-    const payload = this._bootstrapPayload(this._latestRef);
-
-    this._logger.info('Server.Bootstrap', 'Heartbeat broadcast', {
-      ref: this._latestRef,
-      clientCount: this._clients.size,
-    });
-
-    for (const { ioDown } of this._clients.values()) {
-      ioDown.emit(this._events.bootstrap, payload);
+    for (const head of this._heldHeads()) {
+      const payload = this._bootstrapPayload(head);
+      this._logger.info('Server.Bootstrap', 'Heartbeat broadcast', {
+        ref: head.ref,
+        clientCount: this._clients.size,
+      });
+      for (const { ioDown } of this._clients.values()) {
+        ioDown.emit(this._events.bootstrap, payload);
+      }
     }
   }
 
@@ -1619,10 +1663,11 @@ export class Server extends BaseNode {
     if (this._stateBeaconMs <= 0 || this._stateBeaconTimer) return;
     const event = stateBeaconEvent(this._route.flat);
     this._stateBeaconTimer = setInterval(() => {
-      if (!this._latestRef) return;
-      const payload = this._bootstrapPayload(this._latestRef);
-      for (const { ioDown } of this._clients.values()) {
-        ioDown.emit(event, payload);
+      for (const head of this._heldHeads()) {
+        const payload = this._bootstrapPayload(head);
+        for (const { ioDown } of this._clients.values()) {
+          ioDown.emit(event, payload);
+        }
       }
     }, this._stateBeaconMs);
     this._stateBeaconTimer.unref();
@@ -2259,8 +2304,7 @@ export class Server extends BaseNode {
 
     // Clear bootstrap state
     this._latestRef = undefined;
-    this._latestRefOrigin = undefined;
-    this._latestRefPredecessors = undefined;
+    this._heads.clear();
 
     this._tornDown = true;
 

@@ -859,7 +859,7 @@ describe('Server sync protocol', () => {
       const seededRoute = Route.fromFlat('seededBootstrap');
       const { server } = await createSyncServer(seededRoute, {});
       const seededEvents = syncEvents(seededRoute.flat);
-      (server as unknown as { _latestRef?: string })._latestRef = 'seeded-ref';
+      server.seedLatestRef('seeded-ref');
 
       const socketC = new SocketMock() as unknown as SocketWithClientId;
       socketC.__clientId = 'C';
@@ -1392,5 +1392,145 @@ describe('Server sync protocol', () => {
       expect(bootstraps).toHaveLength(1);
       expect(bootstraps[0].r).toBe('boot-ref');
     });
+  });
+});
+
+// .............................................................................
+// A route that carries several independent histories. The server holds the
+// latest ref of each head and says every one of them: a client that missed
+// one history's ref is told it as surely as the history that moved last.
+describe('Server — several heads on one route', () => {
+  let server: Server;
+
+  afterEach(async () => {
+    if (server && !server.isTornDown) {
+      await server.tearDown();
+    }
+  });
+
+  /** The head a ref names: what comes before its first `:`. */
+  const headOf = (ref: string): string => ref.slice(0, Math.max(0, ref.indexOf(':')));
+
+  /** A client that records what it hears on `event`, added to the server. */
+  const listening = async (event: string): Promise<ConnectorPayload[]> => {
+    const seen: ConnectorPayload[] = [];
+    const socket = new SocketMock();
+    socket.connect();
+    socket.on(event, (p: ConnectorPayload) => seen.push(p));
+    await server.addSocket(socket);
+    return seen;
+  };
+
+  it('bootstraps a client with every head, the one that changed last at the end', async () => {
+    const route = Route.fromFlat('severalHeads');
+    server = (await createSyncServer(route, { causalOrdering: true }, { headOf })).server;
+    const events = syncEvents(route.flat);
+    const socketA = await addClient(server);
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1' } as ConnectorPayload);
+    socketA.emit(route.flat, { o: 'originB', r: 'b:1' } as ConnectorPayload);
+    // A ref replaces the one of its own head, and no other.
+    socketA.emit(route.flat, { o: 'originA', r: 'a:2', p: ['a:1'] } as ConnectorPayload);
+
+    const seen = await listening(events.bootstrap);
+    expect(seen.map((p) => p.r)).toEqual(['b:1', 'a:2']);
+    expect(seen.map((p) => p.o)).toEqual(['originB', 'originA']);
+    expect(seen[0]).not.toHaveProperty('p');
+    expect(seen[1].p).toEqual(['a:1']);
+    expect(seen.map((p) => p.seq)).toEqual([2, 3]);
+    expect(server.latestRef).toBe('a:2');
+  });
+
+  it('announces a repeated ref with the number its head last changed at, and its stamp', async () => {
+    const route = Route.fromFlat('severalHeadsRepeat');
+    server = (
+      await createSyncServer(
+        route,
+        { causalOrdering: true },
+        { headOf, stamp: { domain: 'd', hub: 'hub' } },
+      )
+    ).server;
+    const events = syncEvents(route.flat);
+    const socketA = await addClient(server);
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1', c: 'A', seq: 1 } as ConnectorPayload);
+    socketA.emit(route.flat, { o: 'originA', r: 'b:1', c: 'A', seq: 2 } as ConnectorPayload);
+    // The sender says a:1 again, having moved on: relayed, the same state.
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1', c: 'A', seq: 3 } as ConnectorPayload);
+
+    const seen = await listening(events.bootstrap);
+    expect(seen.map((p) => [p.r, p.seq])).toEqual([
+      ['a:1', 1],
+      ['b:1', 2],
+    ]);
+    expect(seen.map((p) => p.stamp?.n)).toEqual([1, 2]);
+  });
+
+  it('lets a ref return that replaced another of its own head, and only that', async () => {
+    const route = Route.fromFlat('severalHeadsReturn');
+    server = (await createSyncServer(route, { causalOrdering: true }, { headOf })).server;
+    const socketA = await addClient(server);
+    const relayed: ConnectorPayload[] = [];
+    const socketB = await addClient(server);
+    socketB.on(route.flat, (p: ConnectorPayload) => relayed.push(p));
+
+    for (const r of ['a:1', 'b:1', 'a:2', 'a:1', 'b:1']) {
+      socketA.emit(route.flat, { o: 'originA', r } as ConnectorPayload);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // a:1 is news again once a:2 replaced it; b:1 is still its head's state.
+    expect(relayed.map((p) => p.r)).toEqual(['a:1', 'b:1', 'a:2', 'a:1']);
+  });
+
+  it('says every head on the state beacon and on the heartbeat', async () => {
+    const route = Route.fromFlat('severalHeadsBeacon');
+    server = (
+      await createSyncServer(
+        route,
+        { causalOrdering: true, bootstrapHeartbeatMs: 30 },
+        { headOf, stateBeaconMs: 30 },
+      )
+    ).server;
+    const events = syncEvents(route.flat);
+    const socketA = await addClient(server);
+    const beacons: ConnectorPayload[] = [];
+    const heartbeats: ConnectorPayload[] = [];
+    socketA.on(stateBeaconEvent(route.flat), (p: ConnectorPayload) => beacons.push(p));
+    socketA.on(events.bootstrap, (p: ConnectorPayload) => heartbeats.push(p));
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1' } as ConnectorPayload);
+    socketA.emit(route.flat, { o: 'originA', r: 'b:1' } as ConnectorPayload);
+
+    await vi.waitFor(() => {
+      expect(new Set(beacons.map((p) => p.r))).toEqual(new Set(['a:1', 'b:1']));
+      expect(new Set(heartbeats.map((p) => p.r))).toEqual(new Set(['a:1', 'b:1']));
+    });
+  });
+
+  it('seeds a head no client set, and leaves one a client did', async () => {
+    const route = Route.fromFlat('severalHeadsSeed');
+    server = (await createSyncServer(route, { causalOrdering: true }, { headOf })).server;
+    const events = syncEvents(route.flat);
+    const socketA = await addClient(server);
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1' } as ConnectorPayload);
+
+    server.seedLatestRef('a:0');
+    server.seedLatestRef('b:0');
+
+    const seen = await listening(events.bootstrap);
+    expect(seen.map((p) => [p.r, p.o])).toEqual([
+      ['a:1', 'originA'],
+      ['b:0', '__server__'],
+    ]);
+    expect(server.latestRef).toBe('a:1');
+  });
+
+  it('holds one head per route without a headOf, whatever its refs look like', async () => {
+    const route = Route.fromFlat('oneHead');
+    server = (await createSyncServer(route, { causalOrdering: true })).server;
+    const events = syncEvents(route.flat);
+    const socketA = await addClient(server);
+    socketA.emit(route.flat, { o: 'originA', r: 'a:1' } as ConnectorPayload);
+    socketA.emit(route.flat, { o: 'originA', r: 'b:1' } as ConnectorPayload);
+
+    const seen = await listening(events.bootstrap);
+    expect(seen.map((p) => [p.r, p.seq])).toEqual([['b:1', 2]]);
   });
 });
