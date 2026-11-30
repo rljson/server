@@ -12,6 +12,72 @@
   without hooks lets everything pass, as before.
 - One `IoServer` per client; the hub's own reads and writes (`io`, `ownIo`) and the
   network control are unchanged.
+### Several heads on one route
+
+- **`ServerOptions.headOf`** names the head a ref belongs to, for a route
+  that carries several independent histories. The server holds the latest
+  ref of every head. The bootstrap, its heartbeat and the state beacon say
+  every head held, the one that changed last at the end, each with its own
+  origin, predecessors, stamp and count of distinct states.
+- A ref replaces the one of its own head only, and a ref that a later one
+  of its own head replaced is relayed again when it returns.
+- `seedLatestRef` seeds the head of its ref when no client has set it.
+  `latestRef` is the ref relayed last, of any head.
+- A relayed payload whose `r` is not a string is dropped, as a `held` one
+  is: it never reaches `headOf`.
+- **Holders per head:** every payload names the holders of its own head —
+  the nodes that hold a ref of that head, each with the newest one it holds.
+  What a node holds of one head says nothing about another. `holders` names
+  per node the ref it was last named holder of.
+- Without `headOf`, every ref belongs to one head, as before.
+
+### Peer reads from every node of the site
+
+- **The hub names the holders of its route:** per node, the newest ref it
+  holds — the sender of every relayed ref, and every node whose client sends
+  `syncEvents(route).held`. It sends each client its own tenant's holders as
+  `holders` on relayed refs, the bootstrap, the heartbeat and the state beacon,
+  keeps them out of the ref log, and forgets a node with its last connection.
+  `server.holders` shows them.
+- **A client says which refs its node holds:** with a node id, it checks its
+  local store after each ref it receives (`MissingRows` of `@rljson/db`) and
+  sends `held` once every row is there, checking again while data arrives
+  (`heldRecheckMs`, default 1, 2, 5, 10, 30, 60 s) and once more after a
+  reconnect.
+- **`PeerReads` asks the holders and the site:** recent senders, holders of
+  the current ref, holders of older refs, then `siteNodes`; `setHolders`,
+  `sources`, `holders`. A `Node` gives its members the other nodes of its
+  topology (`RoutePeerReads.siteNodes`, neither itself nor the hub); a
+  worker keeps a copy it asks its parent for (`__worker:siteNodes`,
+  `siteNodesRefreshMs`). `PeerReadBounds` leaves `siteNodes` out: bounds stay
+  plain data.
+- **Bulk reads spread instead of racing:** rows by their hashes and blocks go
+  to one peer at a time, the least busy, the next on a miss, so each block is
+  sent once; `maxBusyPeers` (4) and `maxReadsPerPeer` (2) bound them, and a
+  read without room waits within its timeout. Small reads still race.
+- **Stats per source and for the hub:** `stats` adds `waits`, `bySource`
+  (per node `reads`, `rows`, `bytes`) and `hub`: what the hub answered because
+  no peer could, counted by `PeerFirstIo` and `PeerFirstBs` through
+  `creditHub`. `PeerReads.rowCount` counts the rows of an answer.
+- **A failed peer is asked again as soon as it shows it is up:** a node that
+  sends a ref, or that the hub names holder of the current ref it did not
+  hold before, is no longer skipped for the rest of `downMs`. A connection
+  refused while the peer's route was still starting kept every read of what
+  it then sent on the hub.
+
+## [0.2.1]
+
+### The rljson DNA 0.4.0: docs language first, no prompts hook
+
+- `@rljson/dna-rljson` 0.4.0, on dna-gg 2.0: the guides and templates of the
+  DNA live in `doc/en/`, `doc/de/` and `doc/fa/`. The Claude Code hook that
+  would keep every prompt in a project management repo is gone, with
+  `.claude/hooks` and `.claude/settings.json`. New are the architecture guide
+  and the `/gg-review-architecture` skill.
+- The own documentation follows: `doc/<file>` to `doc/en/<file>`, the blog
+  posts to `pm/<lang>/2026-Q4/blog/`. The links point to the new places.
+
+## [0.2.0]
 
 ### Peer reads move blocks — breaking
 

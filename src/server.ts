@@ -21,9 +21,11 @@ import {
   ConnectorPayload,
   GapFillRequest,
   GapFillResponse,
+  HeldPayload,
   isRefStamp,
   RefStamp,
   Route,
+  RouteHolders,
   SyncConfig,
   SyncEventNames,
   syncEvents,
@@ -64,6 +66,45 @@ export const GAP_FILL_BATCH_SIZE = 200;
 
 export type SocketWithClientId = Socket & { __clientId?: string };
 
+/** What a server holds of one head: its latest ref, as its producer sent it. */
+interface HeldHead {
+  /** The latest ref. */
+  ref: string;
+
+  /**
+   * Origin of whoever produced {@link ref}.
+   *
+   * The bootstrap used to announce itself as `__server__`, which is true about
+   * the messenger and useless about the message: a client receiving its own
+   * state back could not tell, applied it over a newer local edit, and
+   * destroyed that edit. `@rljson/fs-agent` works around it by remembering the
+   * last ref it sent, which only recognises the most recent one.
+   *
+   * Naming the originator lets the receiving connector's own self-filter do the
+   * job properly, for every ref rather than the latest.
+   */
+  origin?: string;
+
+  /**
+   * What {@link ref} declared it descends from, as its producer sent it.
+   *
+   * The heartbeat is the only thing that reaches a client which lost a
+   * message, and without ancestry it cannot answer the one question such a
+   * client has to ask: *is the hub ahead of me, or is it holding a state I
+   * already left?* Refs are content hashes, so both look like "a ref I have
+   * seen before" — and guessing wrong either loses a deletion or brings a
+   * deleted file back. Forwarding the producer's own predecessors lets the
+   * receiver decide from the history instead of from the hash.
+   */
+  predecessors?: string[];
+
+  /** The stamp {@link ref} was relayed with. */
+  stamp?: RefStamp;
+
+  /** The count of distinct states at which {@link ref} became the head's ref. */
+  seq: number;
+}
+
 /**
  * Options for the Server constructor.
  */
@@ -90,6 +131,25 @@ export interface ServerOptions {
    * which is what `@rljson/fs-agent`'s anti-entropy needs, and all it needs.
    */
   stateBeaconMs?: number;
+  /**
+   * Names the head a ref belongs to, for a route that carries several
+   * independent histories.
+   *
+   * The server holds the latest ref of every head: a ref replaces the one of
+   * its own head and no other, and the bootstrap, its heartbeat and the state
+   * beacon say every head held, the oldest first. Each announcement carries
+   * the count of distinct states at which its head last changed, so a repeat
+   * still reads as one, and the holders of its own head: the nodes that hold
+   * a ref of that head, each with the newest one it holds.
+   *
+   * Omitted, every ref of the route belongs to one head — the route's latest
+   * ref, as before.
+   *
+   * It must not throw, and should name a small, bounded set: the server keeps
+   * every head until it is torn down and repeats each on every bootstrap,
+   * heartbeat and beacon.
+   */
+  headOf?: (ref: string) => string;
   /**
    * Per-consumer flow control for served reads. Omit for the defaults; the
    * hub's off-heap send queue is what this bounds.
@@ -340,10 +400,33 @@ export class Server extends BaseNode {
    * connection, so a receiver can read the data from that node directly.
    */
   private readonly _sourceNodes = new Map<string, string>();
-  /** The hello listener of each connection, to unregister it on removal. */
+  /**
+   * The hello and held listeners of each connection, to unregister them on
+   * removal.
+   */
   private readonly _helloListeners = new Map<
     string,
-    { socket: Socket; listener: (payload: unknown) => void }
+    {
+      socket: Socket;
+      listener: (payload: unknown) => void;
+      held: (payload: unknown) => void;
+    }
+  >();
+  /**
+   * Which node holds which ref of this route: per node and head
+   * ({@link ServerOptions.headOf}), the newest ref of that head it holds
+   * completely, and the tenant of the connection that said so. A node's heads
+   * are kept in the order it was last named holder of them, newest last.
+   *
+   * A node enters as the sender of a relayed ref — it produced the state, so
+   * its store holds it — or by a held payload on `syncEvents(route).held`,
+   * and leaves when its last connection ends. Every client is sent the
+   * holders of its own tenant and of the payload's head as `holders`, so a
+   * reader knows which nodes it can read a ref's data from besides this hub.
+   */
+  private readonly _holders = new Map<
+    string,
+    Map<string, { ref: string; tenantId?: string }>
   >();
   private _refEvictionTimer?: ReturnType<typeof setInterval>;
 
@@ -372,37 +455,14 @@ export class Server extends BaseNode {
   // Archival hook (EventHub etc.)
   private _onRefArrived?: ServerOptions['onRefArrived'];
   private readonly _stamper?: RefStamper;
-  /** The stamp {@link _latestRef} was relayed with, keyed by that ref. */
-  private _latestRefStamp?: { ref: string; stamp: RefStamp };
 
   // Bootstrap state
+  /** The ref relayed last, of any head; before any relay, the first one seeded. */
   private _latestRef: string | undefined;
-  /**
-   * Origin of whoever produced {@link _latestRef}.
-   *
-   * The bootstrap used to announce itself as `__server__`, which is true about
-   * the messenger and useless about the message: a client receiving its own
-   * state back could not tell, applied it over a newer local edit, and
-   * destroyed that edit. `@rljson/fs-agent` works around it by remembering the
-   * last ref it sent, which only recognises the most recent one.
-   *
-   * Naming the originator lets the receiving connector's own self-filter do the
-   * job properly, for every ref rather than the latest.
-   */
-  private _latestRefOrigin: string | undefined;
-
-  /**
-   * What {@link _latestRef} declared it descends from, as its producer sent it.
-   *
-   * The heartbeat is the only thing that reaches a client which lost a
-   * message, and without ancestry it cannot answer the one question such a
-   * client has to ask: *is the hub ahead of me, or is it holding a state I
-   * already left?* Refs are content hashes, so both look like "a ref I have
-   * seen before" — and guessing wrong either loses a deletion or brings a
-   * deleted file back. Forwarding the producer's own predecessors lets the
-   * receiver decide from the history instead of from the hash.
-   */
-  private _latestRefPredecessors: string[] | undefined;
+  /** See {@link ServerOptions.headOf}. */
+  private readonly _headOf: (ref: string) => string;
+  /** Every head this server holds, by its name. */
+  private readonly _heads = new Map<string, HeldHead>();
 
   /**
    * Identity this server announces under, stable for its lifetime.
@@ -497,6 +557,7 @@ export class Server extends BaseNode {
     this._healthCheckMaxStrikes = options?.healthCheckMaxStrikes ?? 3;
     this._onRefArrived = options?.onRefArrived;
     this._stamper = options?.stamp ? new RefStamper(options.stamp) : undefined;
+    this._headOf = options?.headOf ?? (() => '');
 
     // Sync protocol initialization
     this._syncConfig = options?.syncConfig;
@@ -725,7 +786,7 @@ export class Server extends BaseNode {
 
     // Bootstrap: send latest ref to the new client, then a few more times in
     // case it arrived before the client was listening.
-    this._sendBootstrap(ioDown);
+    this._sendBootstrap(ioDown, clientId);
     this._scheduleBootstrapRetries(clientId, ioDown);
 
     // Start heartbeat timer if configured and not already running
@@ -898,7 +959,7 @@ export class Server extends BaseNode {
 
     this._registerDisconnectHandler(clientId, ioUp);
 
-    this._sendBootstrap(ioDown);
+    this._sendBootstrap(ioDown, clientId);
     this._scheduleBootstrapRetries(clientId, ioDown);
     this._startBootstrapHeartbeat();
     this._startStateBeacon();
@@ -934,25 +995,129 @@ export class Server extends BaseNode {
     const listener = (payload: unknown) => {
       const nodeId = (payload as { nodeId?: unknown } | undefined)?.nodeId;
       if (typeof nodeId !== 'string' || nodeId.length === 0) return;
+      const previous = this._sourceNodes.get(clientId);
       this._sourceNodes.set(clientId, nodeId);
+      if (previous !== undefined && previous !== nodeId) {
+        this._dropHolderIfGone(previous);
+      }
       this._logger.info('Server', 'Client named its node', { clientId, nodeId });
     };
+    const held = (payload: unknown) => {
+      const ref = (payload as Partial<HeldPayload> | undefined)?.r;
+      if (typeof ref !== 'string' || ref.length === 0) return;
+      this._noteHolder(clientId, ref, Server._tenantOf(ioUp));
+    };
     ioUp.on(peerReadEvents.hello, listener);
-    this._helloListeners.set(clientId, { socket: ioUp, listener });
+    ioUp.on(this._events.held, held);
+    this._helloListeners.set(clientId, { socket: ioUp, listener, held });
   }
 
   // ...........................................................................
   /**
-   * Forgets the node of a connection and stops listening for its hello.
+   * Forgets the node of a connection and stops listening for its hello. The
+   * node stops being a holder unless another connection belongs to it.
    * @param clientId - The connection.
    */
   private _forgetHello(clientId: string) {
     const hello = this._helloListeners.get(clientId);
     if (hello) {
       hello.socket.off(peerReadEvents.hello, hello.listener);
+      hello.socket.off(this._events.held, hello.held);
       this._helloListeners.delete(clientId);
     }
+    const nodeId = this._sourceNodes.get(clientId);
     this._sourceNodes.delete(clientId);
+    if (nodeId !== undefined) this._dropHolderIfGone(nodeId);
+  }
+
+  // ...........................................................................
+  /**
+   * Records that the node of a connection holds a ref, in place of the ref of
+   * the same head it held before. Nothing happens while the connection has
+   * not said which node it is.
+   * @param clientId - The connection.
+   * @param ref - The ref the node holds completely.
+   * @param tenantId - The tenant pinned on the connection, if any.
+   */
+  private _noteHolder(clientId: string, ref: string, tenantId?: string) {
+    const nodeId = this._sourceNodes.get(clientId);
+    if (nodeId === undefined) return;
+    let heads = this._holders.get(nodeId);
+    if (heads === undefined) {
+      heads = new Map();
+      this._holders.set(nodeId, heads);
+    }
+    const name = this._headOf(ref);
+    // Named last, kept last: `holders` reads the newest from the end.
+    heads.delete(name);
+    heads.set(name, {
+      ref,
+      ...(tenantId === undefined ? {} : { tenantId }),
+    });
+  }
+
+  // ...........................................................................
+  /**
+   * Removes a node from the holders once no connection belongs to it.
+   * @param nodeId - The node.
+   */
+  private _dropHolderIfGone(nodeId: string) {
+    for (const other of this._sourceNodes.values()) {
+      if (other === nodeId) return;
+    }
+    this._holders.delete(nodeId);
+  }
+
+  // ...........................................................................
+  /**
+   * A payload as one client is sent it: with the holders of its tenant and of
+   * the payload's head, or without any `holders` when none are known — also
+   * one a sender put there.
+   * @param payload - The payload.
+   * @param clientId - The receiving connection.
+   * @returns The payload to emit.
+   */
+  private _withHolders(
+    payload: ConnectorPayload,
+    clientId: string,
+  ): ConnectorPayload {
+    const tenantId = Server._tenantOf(this._clients.get(clientId)?.ioUp);
+    const name = this._headOf(payload.r);
+    const holders: RouteHolders = {};
+    let any = false;
+    for (const [nodeId, heads] of this._holders) {
+      const entry = heads.get(name);
+      if (entry === undefined || entry.tenantId !== tenantId) continue;
+      holders[nodeId] = entry.ref;
+      any = true;
+    }
+    return any
+      ? { ...payload, holders }
+      : Server._withoutHolders(payload);
+  }
+
+  // ...........................................................................
+  /**
+   * A payload without `holders`: only this hub may name them.
+   * @param payload - The payload.
+   * @returns It unchanged when it has none, else a copy without them.
+   */
+  private static _withoutHolders(payload: ConnectorPayload): ConnectorPayload {
+    if (payload.holders === undefined) return payload;
+    const withoutHolders = { ...payload };
+    delete withoutHolders.holders;
+    return withoutHolders;
+  }
+
+  // ...........................................................................
+  /**
+   * The tenant pinned on a socket (`socket.data.tenantId`), if any.
+   * @param socket - The socket, if there is one.
+   * @returns The tenant id.
+   */
+  private static _tenantOf(socket?: Socket): string | undefined {
+    return (socket as { data?: { tenantId?: string } } | undefined)?.data
+      ?.tenantId;
   }
 
   // ...........................................................................
@@ -987,7 +1152,11 @@ export class Server extends BaseNode {
       { ioUp: socketA, ioDown: downA },
     ] of this._clients.entries()) {
       socketA.on(this._route.flat, async (payload: ConnectorPayload) => {
-        const ref = payload.r;
+        const ref: unknown = (payload as Partial<ConnectorPayload> | undefined)
+          ?.r;
+        // A ref names a state; anything else announces nothing, and `headOf`
+        // is promised a string. Dropped, as a `held` without one is.
+        if (typeof ref !== 'string' || ref.length === 0) return;
         const senderTenantId = (socketA as any).data?.tenantId as
           | string
           | undefined;
@@ -997,6 +1166,12 @@ export class Server extends BaseNode {
           from: clientIdA,
           tenantId: senderTenantId,
         });
+
+        // The sender produced this state, so its node holds it — also when
+        // the ref is a re-announcement this hub does not relay again.
+        if (!(payload as { __origin?: string }).__origin) {
+          this._noteHolder(clientIdA, ref, senderTenantId);
+        }
 
         // Avoid rebroadcasting the same ref multiple times (two-generation check)
         // A ref is a content hash: it names a STATE, not an event. The same
@@ -1062,21 +1237,30 @@ export class Server extends BaseNode {
         // Suppression is meant to stop a ref echoing around the mesh while it
         // is current, which the just-added `ref` still does. The one it
         // replaces no longer describes anything, so letting it through again
-        // is news, not an echo.
-        if (this._latestRef && this._latestRef !== ref) {
-          this._multicastedRefsCurrent.delete(this._latestRef);
-          this._multicastedRefsPrevious.delete(this._latestRef);
+        // is news, not an echo. A ref replaces the one of its own head only.
+        const name = this._headOf(ref);
+        const held = this._heads.get(name);
+        if (held && held.ref !== ref) {
+          this._multicastedRefsCurrent.delete(held.ref);
+          this._multicastedRefsPrevious.delete(held.ref);
         }
 
-        // Track latest ref for bootstrap, and WHO produced it — see
-        // `_latestRefOrigin`.
-        if (this._latestRef !== ref) this._announceSeq++;
-        this._latestRef = ref;
-        this._latestRefOrigin = (payload as { o?: string })?.o;
+        // Track the head for bootstrap, and WHO produced it — see
+        // `HeldHead.origin`.
+        const same = held?.ref === ref;
+        if (!same) this._announceSeq++;
         const predecessors = (payload as { p?: unknown })?.p;
-        this._latestRefPredecessors = Array.isArray(predecessors)
-          ? predecessors.filter((r): r is string => typeof r === 'string')
-          : undefined;
+        const head: HeldHead = {
+          ref,
+          origin: (payload as { o?: string })?.o,
+          predecessors: Array.isArray(predecessors)
+            ? predecessors.filter((r): r is string => typeof r === 'string')
+            : undefined,
+          stamp: same ? held.stamp : undefined,
+          seq: same ? held.seq : this._announceSeq,
+        };
+        this._heads.set(name, head);
+        this._latestRef = ref;
 
         const p = payload as any;
 
@@ -1099,11 +1283,13 @@ export class Server extends BaseNode {
           : isRefStamp(payload.stamp)
             ? payload.stamp
             : undefined;
-        const sourced = this._withSource(payload, clientIdA);
+        const sourced = Server._withoutHolders(
+          this._withSource(payload, clientIdA),
+        );
         const relayed: ConnectorPayload = stamp
           ? { ...sourced, stamp }
           : sourced;
-        if (stamp) this._latestRefStamp = { ref, stamp };
+        if (stamp) head.stamp = stamp;
         if (this._stamper && stamp) {
           // Fan-out skips the sender, so it is told its stamp here.
           downA.emit(this._events.stamp, { r: ref, stamp });
@@ -1161,9 +1347,14 @@ export class Server extends BaseNode {
           if (receiverTenantId !== senderTenantId) continue;
 
           // clone and mark the forwarded payload with the origin to prevent loops
-          const forwarded = Object.assign({}, relayed, {
-            __origin: clientIdA,
-          });
+          // Holders per receiver: each is sent its own tenant's. The ref log
+          // keeps `relayed` without them, since they would be stale by the
+          // time a gap-fill replays it.
+          const forwarded = Object.assign(
+            {},
+            this._withHolders(relayed, clientIdB),
+            { __origin: clientIdA },
+          );
 
           this._logger.traffic('out', 'Server.Multicast', this._route.flat, {
             ref,
@@ -1200,6 +1391,21 @@ export class Server extends BaseNode {
    */
   get connectedNodes(): string[] {
     return [...new Set(this._sourceNodes.values())];
+  }
+
+  /**
+   * Which node holds which ref of this route, over every tenant and head: per
+   * node, the ref it was last named holder of. Each client is sent only its
+   * own tenant's of the payload's head, as `holders` on what this server
+   * sends it.
+   */
+  get holders(): RouteHolders {
+    const holders: RouteHolders = {};
+    for (const [nodeId, heads] of this._holders) {
+      // Newest last: the last one written stays.
+      for (const { ref } of heads.values()) holders[nodeId] = ref;
+    }
+    return holders;
   }
 
   /**
@@ -1364,27 +1570,29 @@ export class Server extends BaseNode {
   }
 
   /**
-   * Returns the latest ref tracked by the server (for bootstrap / diagnostics).
+   * The ref relayed last, of any head; before any relay, the first one
+   * seeded (for diagnostics).
    */
   get latestRef(): string | undefined {
     return this._latestRef;
   }
 
   /**
-   * Seeds the latest ref from an external source (e.g. a previous role's
-   * Connector or Server). This allows bootstrap to work immediately when
-   * clients connect, even if no new writes have arrived yet.
-   * @param ref - The ref to seed as the latest known state.
+   * Seeds the head of a ref from an external source (e.g. a previous role's
+   * Connector or Server), so that the bootstrap says it as soon as clients
+   * connect, before any new write. A head a client has set keeps its ref.
+   * @param ref - The ref to seed as the latest known state of its head.
    */
   seedLatestRef(ref: string): void {
-    // Only seed if no client push has already set _latestRef.
+    // Only seed a head no client push has already set.
     // During hub transitions a fast client may push before the new hub
     // finishes its own storeInDb + seedLatestRef.  Overwriting with the
     // seed would clobber the client's more-recent tree.
-    if (!this._latestRef) {
-      this._latestRef = ref;
-      this._latestRefPredecessors = undefined;
+    const name = this._headOf(ref);
+    if (!this._heads.has(name)) {
       this._announceSeq++;
+      this._heads.set(name, { ref, seq: this._announceSeq });
+      this._latestRef ??= ref;
     }
     // Always mark the seeded ref as already-multicast so that stale
     // client re-sends of the same ref are deduplicated.
@@ -1413,11 +1621,6 @@ export class Server extends BaseNode {
   // ...........................................................................
 
   /**
-   * Sends the latest ref to a specific client socket as a bootstrap message.
-   * If no ref has been seen yet, this is a no-op.
-   * @param ioDown - The downstream socket to send the bootstrap message on.
-   */
-  /**
    * Repeats a fresh connection's bootstrap a few times, then stops.
    *
    * See {@link Server._bootstrapRetryDelaysMs} for why this is a per-connection
@@ -1432,9 +1635,9 @@ export class Server extends BaseNode {
     this._cancelBootstrapRetries(clientId);
     const timers = Server._bootstrapRetryDelaysMs.map((ms) => {
       const t = setTimeout(() => {
-        // Re-read _latestRef at fire time: by now it may have advanced, and
-        // the newer state is the more useful thing to announce.
-        this._sendBootstrap(ioDown);
+        // Read the heads at fire time: by now they may have advanced, and
+        // the newer states are the more useful thing to announce.
+        this._sendBootstrap(ioDown, clientId);
       }, ms);
       t.unref?.();
       return t;
@@ -1466,58 +1669,73 @@ export class Server extends BaseNode {
    *
    * Falls back to the server for a ref the server itself seeded, so the field
    * is never absent and a receiver always has something to compare against.
-   * @param ref - The ref being announced.
+   * @param head - The head being announced.
    * @returns The payload both bootstrap paths send.
    */
-  private _bootstrapPayload(ref: string): ConnectorPayload {
+  private _bootstrapPayload(head: HeldHead): ConnectorPayload {
     const payload: ConnectorPayload = {
-      o: this._latestRefOrigin ?? '__server__',
-      r: ref,
+      o: head.origin ?? '__server__',
+      r: head.ref,
       c: this._announceId,
-      seq: this._announceSeq,
+      seq: head.seq,
     };
     // Only when the producer declared any: an absent field and an empty one
     // mean the same thing to a receiver, and the absent one keeps a seeded
     // or ancestry-free announcement byte-identical to what it always was.
-    if (this._latestRefPredecessors?.length) {
-      payload.p = [...this._latestRefPredecessors];
+    if (head.predecessors?.length) {
+      payload.p = [...head.predecessors];
     }
-    if (this._latestRefStamp?.ref === ref) {
-      payload.stamp = this._latestRefStamp.stamp;
+    if (head.stamp) {
+      payload.stamp = head.stamp;
     }
     return payload;
   }
 
-  private _sendBootstrap(ioDown: SocketWithClientId) {
-    if (!this._latestRef) return;
-
-    const payload = this._bootstrapPayload(this._latestRef);
-
-    this._logger.info('Server.Bootstrap', 'Sending bootstrap ref', {
-      ref: this._latestRef,
-      to: ioDown.__clientId,
-    });
-
-    ioDown.emit(this._events.bootstrap, payload);
+  /**
+   * Every head this server holds, the one that changed last at the end — a
+   * receiver that keeps the newest announcement keeps the newest state.
+   * @returns The heads, oldest first.
+   */
+  private _heldHeads(): HeldHead[] {
+    return [...this._heads.values()].sort((a, b) => a.seq - b.seq);
   }
 
   /**
-   * Broadcasts the latest ref to all connected clients as a heartbeat.
+   * Sends every head to one client as its bootstrap, the one that changed
+   * last at the end. Sends nothing while no head is held.
+   * @param ioDown - The downstream socket to send the bootstrap on.
+   * @param clientId - The client, whose tenant's holders go with each head.
+   */
+  private _sendBootstrap(ioDown: SocketWithClientId, clientId: string) {
+    for (const head of this._heldHeads()) {
+      this._logger.info('Server.Bootstrap', 'Sending bootstrap ref', {
+        ref: head.ref,
+        to: ioDown.__clientId,
+      });
+      ioDown.emit(
+        this._events.bootstrap,
+        this._withHolders(this._bootstrapPayload(head), clientId),
+      );
+    }
+  }
+
+  /**
+   * Broadcasts every head to all connected clients as a heartbeat.
    * Each client's dedup pipeline will filter out refs it already has.
    */
   private _broadcastBootstrapHeartbeat() {
-    /* v8 ignore if -- @preserve */
-    if (!this._latestRef) return;
-
-    const payload = this._bootstrapPayload(this._latestRef);
-
-    this._logger.info('Server.Bootstrap', 'Heartbeat broadcast', {
-      ref: this._latestRef,
-      clientCount: this._clients.size,
-    });
-
-    for (const { ioDown } of this._clients.values()) {
-      ioDown.emit(this._events.bootstrap, payload);
+    for (const head of this._heldHeads()) {
+      const payload = this._bootstrapPayload(head);
+      this._logger.info('Server.Bootstrap', 'Heartbeat broadcast', {
+        ref: head.ref,
+        clientCount: this._clients.size,
+      });
+      for (const [clientId, { ioDown }] of this._clients) {
+        ioDown.emit(
+          this._events.bootstrap,
+          this._withHolders(payload, clientId),
+        );
+      }
     }
   }
 
@@ -1655,10 +1873,11 @@ export class Server extends BaseNode {
     if (this._stateBeaconMs <= 0 || this._stateBeaconTimer) return;
     const event = stateBeaconEvent(this._route.flat);
     this._stateBeaconTimer = setInterval(() => {
-      if (!this._latestRef) return;
-      const payload = this._bootstrapPayload(this._latestRef);
-      for (const { ioDown } of this._clients.values()) {
-        ioDown.emit(event, payload);
+      for (const head of this._heldHeads()) {
+        const payload = this._bootstrapPayload(head);
+        for (const [clientId, { ioDown }] of this._clients) {
+          ioDown.emit(event, this._withHolders(payload, clientId));
+        }
       }
     }, this._stateBeaconMs);
     this._stateBeaconTimer.unref();
@@ -2296,8 +2515,7 @@ export class Server extends BaseNode {
 
     // Clear bootstrap state
     this._latestRef = undefined;
-    this._latestRefOrigin = undefined;
-    this._latestRefPredecessors = undefined;
+    this._heads.clear();
 
     this._tornDown = true;
 

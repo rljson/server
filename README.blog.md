@@ -29,4 +29,10 @@ Add posts as Markdown entries in this file (newest last). Keep each post small a
 ## 2026-11-02 — Node becomes the base of every node
 
 - `Node`: one port in every role, a hub service for every route, members that follow the hub; peer reads from the source of a ref
-- Post: [doc/blog/2026/2026-11-02-node-becomes-the-base-of-every-node.md](doc/blog/2026/2026-11-02-node-becomes-the-base-of-every-node.md), German: [doc/de/blog/2026/2026-11-02-node-becomes-the-base-of-every-node.md](doc/de/blog/2026/2026-11-02-node-becomes-the-base-of-every-node.md)
+- Post: [pm/en/2026-Q4/blog/2026-11-02-node-becomes-the-base-of-every-node.md](pm/en/2026-Q4/blog/2026-11-02-node-becomes-the-base-of-every-node.md), German: [pm/de/2026-Q4/blog/2026-11-02-node-becomes-the-base-of-every-node.md](pm/de/2026-Q4/blog/2026-11-02-node-becomes-the-base-of-every-node.md)
+
+## 2026-11-30 — a head per name on a route
+
+- `ServerOptions.headOf`: the hub keeps, repeats and heals every head of a
+  route, and keeps the holders of peer reads per head
+- Post: [pm/en/2026-Q4/blog/2026-11-30-keep-a-head-per-name-on-a-route.md](pm/en/2026-Q4/blog/2026-11-30-keep-a-head-per-name-on-a-route.md)

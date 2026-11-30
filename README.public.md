@@ -402,6 +402,7 @@ const server = new Server(route, io, bs, {
 | `ackTimeoutMs`          | 10 000     | Timeout for collecting individual client ACKs before emitting the aggregated ACK. Falls back to `syncConfig.ackTimeoutMs`.                                                                |
 | `disableLocalCache`     | false      | When true, the server skips creating local IoMem/BsMem caches. The server acts as a pure relay, reading data only from connected client peers. Useful for memory-constrained deployments. |
 | `onRefArrived`          | undefined  | Hook awaited for every new ref before multicast. Receives `{ tenantId?, route, ref, sourceNodeId }`. If it throws, the ref is dropped (neither archived nor forwarded). See [EventHub archival hook](#eventhub-archival-hook--tenant-keyed-multicast). |
+| `headOf`                | undefined  | Names the head a ref belongs to, for a route that carries several independent histories; the server holds and repeats the latest ref of every head. See [Several heads on one route](#several-heads-on-one-route). |
 | `stamp`                 | undefined  | `{ domain, hub, stateFile?, minEpoch? }`. Stamps every ref this server relays with a `RefStamp`, so the fleet shares one order that no clock decides. See [Stamps](#stamps-one-order-for-the-fleet-from-no-clock). |
 | `events`                | new `DbEvents` | The event model of `server.db`. Its hooks see every read and write a client makes on the hub's stores. See [Hooks on client reads and writes](#hooks-on-client-reads-and-writes). |
 
@@ -573,6 +574,43 @@ that reason.
 
 - Nothing is sent before the hub holds a state
 - The timer calls `.unref()` and is cleared by `tearDown()`
+
+### Several heads on one route
+
+A route can carry several independent histories, each with its own head.
+`headOf` names the head a ref belongs to. The server then holds the latest
+ref of every head: a ref replaces the one of its own head and no other.
+
+```ts
+const server = new Server(route, io, bs, {
+  stateBeaconMs: 30_000,
+  // Refs look like `<name>:<hash>`: one head per name.
+  headOf: (ref) => ref.slice(0, Math.max(0, ref.indexOf(':'))),
+});
+```
+
+The bootstrap, its heartbeat and the state beacon then say every head held,
+the one that changed last at the end. Without `headOf` they would say only
+the ref that came last, so a client that missed another head's ref would
+not hear of it until that head moved again.
+
+- Each announcement carries `o`, `p` and `stamp` of its own head, and as
+  `seq` the count of distinct states at which that head last changed. A
+  repeat of one head therefore still reads as a repeat.
+- A ref that a later ref of its own head replaced is relayed again when it
+  returns. A ref of another head does not retire it.
+- The `holders` of a payload are those of its own head: the nodes that hold
+  a ref of that head, each with the newest one it holds. `server.holders`
+  names per node the ref it was last named holder of.
+- `seedLatestRef(ref)` seeds the head of `ref` when no client has set that
+  head yet.
+- `latestRef` is the ref relayed last, of any head; before any relay, the
+  first one seeded.
+- `headOf` must not throw and should return a small, bounded set of names:
+  the server keeps every head until it is torn down and repeats each on
+  every bootstrap, heartbeat and beacon. A relayed payload whose `r` is not
+  a string is dropped before it reaches `headOf`.
+- Omitted, every ref belongs to one head: the behaviour without the option.
 
 ### Stamps (one order for the fleet, from no clock)
 
@@ -978,9 +1016,29 @@ B reads the ref's rows/blobs:
   its node id on connect (`peerReadEvents.hello`). The hub names that node as
   `src` on every ref it relays from the connection, and removes a `src` a
   sender set itself.
-- **Sources are hints.** A read carries no ref, so a client asks the nodes that
-  recently sent it refs (`maxSourcesPerRead`, newest first, within
-  `sourceTtlMs`). A wrong hint costs a quick "don't have it".
+- **The hub names the holders.** Per route it knows which node holds which
+  ref: the sender of every relayed ref, and every node whose client says it
+  holds one (`syncEvents(route).held`). It sends each client the holders of
+  its own tenant as `holders` on relayed refs, the bootstrap, the heartbeat
+  and the state beacon, and forgets a node with its last connection
+  (`server.holders`). A late joiner so has its sources from the first read.
+- **A client says what it holds.** A client with a node id checks its local
+  store after each ref it receives — every row under the ref, through
+  `MissingRows` of `@rljson/db` — and tells the hub `held` once nothing is
+  missing, checking again while the data is still arriving
+  (`heldRecheckMs`). No agent code is involved; blobs are not checked, a
+  holder that lacks one answers "don't have it".
+- **Sources are hints, in order.** A read carries no ref, so a client asks the
+  nodes that recently sent it refs (within `sourceTtlMs`), then the holders
+  of the current ref, the holders of older refs, and the other nodes of its
+  site (`siteNodes`); the hub last. A wrong hint costs a quick "don't have
+  it". `client.peerReads.sources` shows the order.
+- **Small reads race, bulk reads spread.** A row read by a where clause, a
+  blob's block list or properties ask the first `maxSourcesPerRead` at once.
+  Rows by their hashes and blocks ask one peer — the least busy — and the next
+  on a miss, so a catch-up is spread over the peers and each block is sent
+  once. At most `maxBusyPeers` peers are busy and `maxReadsPerPeer` reads run
+  on one; a read without room waits for it within its own timeout.
 - **The peers sit inside the hub's slot.** `PeerFirstIo` / `PeerFirstBs` wrap
   the client's Io/Bs to the hub: peers first, then the hub, whose answer —
   rows, nothing, or an error — is returned unchanged. To the client's multi
@@ -992,7 +1050,10 @@ B reads the ref's rows/blobs:
   changes, deletes and closing are refused. It serves under backpressure and
   a serving gate (`maxConcurrentServes`, default `SL_CLIENT_MAX_SERVES` or 4).
 - **A failing peer is skipped.** A timeout, a refused or broken connection
-  counts as a failure; the peer is skipped for `downMs`. A connection that
+  counts as a failure; the peer is skipped for `downMs`, or until it sends a
+  ref or the hub names it holder of the current ref it did not hold before —
+  a connection refused while its route was still starting must not keep the
+  reads of what it then sends away from it. A connection that
   ends mid-read ends the read at once. A blob is read block by block, each
   block from a peer that holds it, otherwise from the hub — blocks are
   content-addressed, so a stream that loses its peer goes on from the hub
@@ -1023,7 +1084,9 @@ const client = new Client(socket, io, bs, route, {
   },
 });
 await client.init();
-client.peerReads?.stats; // { hits, misses, failures }
+client.peerReads?.stats; // { hits, waits, misses, failures, bySource, hub }
+// bySource: per node { reads, rows, bytes } it answered
+// hub: { reads, rows, bytes } the hub answered because no peer could
 ```
 
 ### Options
@@ -1034,10 +1097,13 @@ client.peerReads?.stats; // { hits, misses, failures }
 | `blobTimeoutMs`     | 10 000   | Longest one block (up to 4 MB) may take on a peer           |
 | `connectTimeoutMs`  | 3 000    | Longest opening a peer connection may take                  |
 | `sourceTtlMs`       | 60 000   | How long a node stays a source after its last ref           |
-| `maxSourcesPerRead` | 2        | Sources one read asks at once, newest first                 |
+| `maxSourcesPerRead` | 2        | Sources a small read asks at once                           |
+| `maxBusyPeers`      | 4        | Peers bulk reads keep busy at once                          |
+| `maxReadsPerPeer`   | 2        | Bulk reads one peer serves at once                          |
+| `siteNodes`         | none     | The site's other nodes, asked after the holders; a `Node` passes its topology |
 | `maxConnections`    | 8        | Peer connections kept open; the least recently used goes    |
 | `idleMs`            | 60 000   | A peer connection unused this long is closed                |
-| `downMs`            | 30 000   | A failed peer is skipped this long                          |
+| `downMs`            | 30 000   | A failed peer is skipped this long, unless it sends a ref or holds a new current ref first |
 
 The serving side is bounded per member (`ClientRoute`/`WorkerRoute` option
 `serve`: `maxConcurrentServes`, `backpressure`).
