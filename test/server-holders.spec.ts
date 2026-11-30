@@ -391,6 +391,20 @@ describe('Server holders', () => {
       expect(server.holders).toEqual({ 'node-a': 'x:2', 'node-b': 'x:1' });
     });
 
+    it('drops a relayed payload whose ref is no string before headOf sees it', async () => {
+      await createServer({ headOf });
+      const a = await connect('node-a');
+      const b = await connect('node-b');
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 42 });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: '' });
+      a.clientSide.emit(route.flat, undefined);
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+
+      expect(b.received.map((p) => p.r)).toEqual(['x:1']);
+      expect(server.holders).toEqual({ 'node-a': 'x:1' });
+    });
+
     it('names the holders of each head in the state beacon', async () => {
       await createServer({ headOf, stateBeaconMs: 10 });
       const a = await connect('node-a');

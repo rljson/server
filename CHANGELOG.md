@@ -12,7 +12,9 @@
 - A ref replaces the one of its own head only, and a ref that a later one
   of its own head replaced is relayed again when it returns.
 - `seedLatestRef` seeds the head of its ref when no client has set it.
-  `latestRef` is the ref that changed a head last.
+  `latestRef` is the ref relayed last, of any head.
+- A relayed payload whose `r` is not a string is dropped, as a `held` one
+  is: it never reaches `headOf`.
 - **Holders per head:** every payload names the holders of its own head —
   the nodes that hold a ref of that head, each with the newest one it holds.
   What a node holds of one head says nothing about another. `holders` names

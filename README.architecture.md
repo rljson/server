@@ -280,7 +280,7 @@ reads a client asks the node that sent the ref first.
 | ---------------- | ---------- | ------------------------------------------------------------------------ |
 | hello            | Client→hub | `peerReadEvents.hello` with the node id, on connect and every reconnect  |
 | `src`            | hub        | set on every relayed ref from a known connection; a sender's own is removed |
-| `holders`        | hub        | per route and tenant: node → newest ref it holds; on relays, bootstrap, beacon |
+| `holders`        | hub        | per route and tenant: node → head → newest ref of that head it holds; each payload names its own head's |
 | `held`           | Client→hub | sent once `MissingRows` finds every row under a received ref locally (`HeldReporter`) |
 | `PeerReads`      | client     | sources in order (senders, holders, site), small reads race, bulk reads spread within bounds |
 | `PeerFirstIo/Bs` | client     | wrap the hub's Io/Bs inside its multi slot: peers first, then the hub     |
@@ -1546,30 +1546,32 @@ When `causalOrdering` is enabled:
 
 ### Bootstrap (late joiner support)
 
-The server tracks the most recent ref seen on `_latestRef` (updated in `_multicastRefs` on every broadcast). This enables two mechanisms:
+The server keeps the latest ref of every head in `_heads`: one `HeldHead` per name that `ServerOptions.headOf` gives, a single head without it. `_multicastRefs` updates it on every relay, `seedLatestRef` for a head no client has set. This enables two mechanisms:
 
 **Immediate bootstrap on connect:**
 
-When `addSocket()` completes, the server calls `_sendBootstrap(ioDown)` which emits a `ConnectorPayload` with `o: '__server__'` and `r: _latestRef` on the `${route}:bootstrap` event. The Connector's `_registerBootstrapHandler()` feeds this into `_processIncoming()`, triggering listen callbacks and applying dedup automatically.
+When `addSocket()` completes, the server calls `_sendBootstrap(ioDown, clientId)`, which emits one `ConnectorPayload` per head on the `${route}:bootstrap` event, the head that changed last at the end (`_heldHeads()`, by `seq`). The Connector's `_registerBootstrapHandler()` feeds each into `_processIncoming()`, triggering listen callbacks and applying dedup automatically.
 
 **Periodic heartbeat (optional):**
 
-When `bootstrapHeartbeatMs > 0` in `SyncConfig`, `_startBootstrapHeartbeat()` starts an interval timer that calls `_broadcastBootstrapHeartbeat()` to emit the latest ref to all connected clients. The timer calls `.unref()` so it doesn't keep the process alive. `tearDown()` clears the timer.
+When `bootstrapHeartbeatMs > 0` in `SyncConfig`, `_startBootstrapHeartbeat()` starts an interval timer that calls `_broadcastBootstrapHeartbeat()` to emit every head to all connected clients. The timer calls `.unref()` so it doesn't keep the process alive. `tearDown()` clears the timer.
 
 ```text
    addSocket(socketB)
        │
        ├─ setup IoPeer, BsPeer, multicast listeners
-       ├─ _sendBootstrap(ioDown)  →  emit(bootstrap, { o: '__server__', r: latestRef })
+       ├─ _sendBootstrap(ioDown, clientId)  →  emit(bootstrap, payload) per head, oldest first
        └─ _startBootstrapHeartbeat()  →  setInterval(broadcastBootstrapHeartbeat, ms)
 ```
 
-**What an announcement carries** (`_bootstrapPayload`): `r` = `_latestRef`,
-`o` = the origin of the client that produced it (`_latestRefOrigin`, or
-`'__server__'` when seeded), `c` = `_announceId`, `seq` = `_announceSeq`, and
-`p` = `_latestRefPredecessors` when the producer declared any. `p` is recorded
-from the multicast payload alongside `_latestRefOrigin`, cleared when a later
-ref declares none, and never set for a seeded ref.
+**What an announcement carries** (`_bootstrapPayload(head)`): `r` = the
+head's ref, `o` = the origin of the client that produced it (`'__server__'`
+when seeded), `c` = `_announceId`, `seq` = the head's `seq` (the count of
+distinct states at which it last changed), `p` = its predecessors when the
+producer declared any, and `stamp` when the hub stamped it. `p` is recorded
+from the multicast payload, cleared when a later ref of the same head
+declares none, and never set for a seeded ref. `_withHolders` adds the
+holders of that head for the receiving client's tenant.
 
 It exists for the receiver that lost a message. The heartbeat is the only
 thing that reaches such a client, and without ancestry it cannot decide
@@ -1579,7 +1581,7 @@ either loses a deletion or brings a deleted file back.
 
 **State beacon** (`ServerOptions.stateBeaconMs`, off by default):
 `_startStateBeacon()` runs next to `_startBootstrapHeartbeat()` in `addSocket`
-and `addBroadcastSocket`, and emits `_bootstrapPayload(_latestRef)` on
+and `addBroadcastSocket`, and emits `_bootstrapPayload(head)` for every head on
 `stateBeaconEvent(route)` (from `@rljson/db`) = `${route}:state` to every client's `ioDown`. Same
 payload, different event — and that is the whole design: the connector never
 subscribes to it, so a beacon can make a client *notice* a lasting

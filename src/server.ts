@@ -144,6 +144,10 @@ export interface ServerOptions {
    *
    * Omitted, every ref of the route belongs to one head — the route's latest
    * ref, as before.
+   *
+   * It must not throw, and should name a small, bounded set: the server keeps
+   * every head until it is torn down and repeats each on every bootstrap,
+   * heartbeat and beacon.
    */
   headOf?: (ref: string) => string;
   /**
@@ -434,7 +438,7 @@ export class Server extends BaseNode {
   private readonly _stamper?: RefStamper;
 
   // Bootstrap state
-  /** The ref that changed a head last, of any head. */
+  /** The ref relayed last, of any head; before any relay, the first one seeded. */
   private _latestRef: string | undefined;
   /** See {@link ServerOptions.headOf}. */
   private readonly _headOf: (ref: string) => string;
@@ -1125,7 +1129,11 @@ export class Server extends BaseNode {
       { ioUp: socketA, ioDown: downA },
     ] of this._clients.entries()) {
       socketA.on(this._route.flat, async (payload: ConnectorPayload) => {
-        const ref = payload.r;
+        const ref: unknown = (payload as Partial<ConnectorPayload> | undefined)
+          ?.r;
+        // A ref names a state; anything else announces nothing, and `headOf`
+        // is promised a string. Dropped, as a `held` without one is.
+        if (typeof ref !== 'string' || ref.length === 0) return;
         const senderTenantId = (socketA as any).data?.tenantId as
           | string
           | undefined;
@@ -1526,17 +1534,18 @@ export class Server extends BaseNode {
   }
 
   /**
-   * The ref that changed a head last, of any head (for diagnostics).
+   * The ref relayed last, of any head; before any relay, the first one
+   * seeded (for diagnostics).
    */
   get latestRef(): string | undefined {
     return this._latestRef;
   }
 
   /**
-   * Seeds the latest ref from an external source (e.g. a previous role's
-   * Connector or Server). This allows bootstrap to work immediately when
-   * clients connect, even if no new writes have arrived yet.
-   * @param ref - The ref to seed as the latest known state.
+   * Seeds the head of a ref from an external source (e.g. a previous role's
+   * Connector or Server), so that the bootstrap says it as soon as clients
+   * connect, before any new write. A head a client has set keeps its ref.
+   * @param ref - The ref to seed as the latest known state of its head.
    */
   seedLatestRef(ref: string): void {
     // Only seed a head no client push has already set.
@@ -1576,11 +1585,6 @@ export class Server extends BaseNode {
   // ...........................................................................
 
   /**
-   * Sends the latest ref to a specific client socket as a bootstrap message.
-   * If no ref has been seen yet, this is a no-op.
-   * @param ioDown - The downstream socket to send the bootstrap message on.
-   */
-  /**
    * Repeats a fresh connection's bootstrap a few times, then stops.
    *
    * See {@link Server._bootstrapRetryDelaysMs} for why this is a per-connection
@@ -1595,8 +1599,8 @@ export class Server extends BaseNode {
     this._cancelBootstrapRetries(clientId);
     const timers = Server._bootstrapRetryDelaysMs.map((ms) => {
       const t = setTimeout(() => {
-        // Re-read _latestRef at fire time: by now it may have advanced, and
-        // the newer state is the more useful thing to announce.
+        // Read the heads at fire time: by now they may have advanced, and
+        // the newer states are the more useful thing to announce.
         this._sendBootstrap(ioDown, clientId);
       }, ms);
       t.unref?.();
@@ -1660,6 +1664,12 @@ export class Server extends BaseNode {
     return [...this._heads.values()].sort((a, b) => a.seq - b.seq);
   }
 
+  /**
+   * Sends every head to one client as its bootstrap, the one that changed
+   * last at the end. Sends nothing while no head is held.
+   * @param ioDown - The downstream socket to send the bootstrap on.
+   * @param clientId - The client, whose tenant's holders go with each head.
+   */
   private _sendBootstrap(ioDown: SocketWithClientId, clientId: string) {
     for (const head of this._heldHeads()) {
       this._logger.info('Server.Bootstrap', 'Sending bootstrap ref', {

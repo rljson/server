@@ -402,6 +402,7 @@ const server = new Server(route, io, bs, {
 | `ackTimeoutMs`          | 10 000     | Timeout for collecting individual client ACKs before emitting the aggregated ACK. Falls back to `syncConfig.ackTimeoutMs`.                                                                |
 | `disableLocalCache`     | false      | When true, the server skips creating local IoMem/BsMem caches. The server acts as a pure relay, reading data only from connected client peers. Useful for memory-constrained deployments. |
 | `onRefArrived`          | undefined  | Hook awaited for every new ref before multicast. Receives `{ tenantId?, route, ref, sourceNodeId }`. If it throws, the ref is dropped (neither archived nor forwarded). See [EventHub archival hook](#eventhub-archival-hook--tenant-keyed-multicast). |
+| `headOf`                | undefined  | Names the head a ref belongs to, for a route that carries several independent histories; the server holds and repeats the latest ref of every head. See [Several heads on one route](#several-heads-on-one-route). |
 | `stamp`                 | undefined  | `{ domain, hub, stateFile?, minEpoch? }`. Stamps every ref this server relays with a `RefStamp`, so the fleet shares one order that no clock decides. See [Stamps](#stamps-one-order-for-the-fleet-from-no-clock). |
 
 ## Client options
@@ -577,7 +578,12 @@ not hear of it until that head moved again.
   names per node the ref it was last named holder of.
 - `seedLatestRef(ref)` seeds the head of `ref` when no client has set that
   head yet.
-- `latestRef` is the ref that changed a head last.
+- `latestRef` is the ref relayed last, of any head; before any relay, the
+  first one seeded.
+- `headOf` must not throw and should return a small, bounded set of names:
+  the server keeps every head until it is torn down and repeats each on
+  every bootstrap, heartbeat and beacon. A relayed payload whose `r` is not
+  a string is dropped before it reaches `headOf`.
 - Omitted, every ref belongs to one head: the behaviour without the option.
 
 ### Stamps (one order for the fleet, from no clock)
