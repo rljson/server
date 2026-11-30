@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Several heads on one route
+
+- **`ServerOptions.headOf`** names the head a ref belongs to, for a route
+  that carries several independent histories. The server holds the latest
+  ref of every head. The bootstrap, its heartbeat and the state beacon say
+  every head held, the one that changed last at the end, each with its own
+  origin, predecessors, stamp and count of distinct states.
+- A ref replaces the one of its own head only, and a ref that a later one
+  of its own head replaced is relayed again when it returns.
+- `seedLatestRef` seeds the head of its ref when no client has set it.
+  `latestRef` is the ref relayed last, of any head.
+- A relayed payload whose `r` is not a string is dropped, as a `held` one
+  is: it never reaches `headOf`.
+- **Holders per head:** every payload names the holders of its own head —
+  the nodes that hold a ref of that head, each with the newest one it holds.
+  What a node holds of one head says nothing about another. `holders` names
+  per node the ref it was last named holder of.
+- Without `headOf`, every ref belongs to one head, as before.
+
 ### Peer reads from every node of the site
 
 - **The hub names the holders of its route:** per node, the newest ref it

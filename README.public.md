@@ -402,6 +402,7 @@ const server = new Server(route, io, bs, {
 | `ackTimeoutMs`          | 10 000     | Timeout for collecting individual client ACKs before emitting the aggregated ACK. Falls back to `syncConfig.ackTimeoutMs`.                                                                |
 | `disableLocalCache`     | false      | When true, the server skips creating local IoMem/BsMem caches. The server acts as a pure relay, reading data only from connected client peers. Useful for memory-constrained deployments. |
 | `onRefArrived`          | undefined  | Hook awaited for every new ref before multicast. Receives `{ tenantId?, route, ref, sourceNodeId }`. If it throws, the ref is dropped (neither archived nor forwarded). See [EventHub archival hook](#eventhub-archival-hook--tenant-keyed-multicast). |
+| `headOf`                | undefined  | Names the head a ref belongs to, for a route that carries several independent histories; the server holds and repeats the latest ref of every head. See [Several heads on one route](#several-heads-on-one-route). |
 | `stamp`                 | undefined  | `{ domain, hub, stateFile?, minEpoch? }`. Stamps every ref this server relays with a `RefStamp`, so the fleet shares one order that no clock decides. See [Stamps](#stamps-one-order-for-the-fleet-from-no-clock). |
 
 ## Client options
@@ -547,6 +548,43 @@ that reason.
 
 - Nothing is sent before the hub holds a state
 - The timer calls `.unref()` and is cleared by `tearDown()`
+
+### Several heads on one route
+
+A route can carry several independent histories, each with its own head.
+`headOf` names the head a ref belongs to. The server then holds the latest
+ref of every head: a ref replaces the one of its own head and no other.
+
+```ts
+const server = new Server(route, io, bs, {
+  stateBeaconMs: 30_000,
+  // Refs look like `<name>:<hash>`: one head per name.
+  headOf: (ref) => ref.slice(0, Math.max(0, ref.indexOf(':'))),
+});
+```
+
+The bootstrap, its heartbeat and the state beacon then say every head held,
+the one that changed last at the end. Without `headOf` they would say only
+the ref that came last, so a client that missed another head's ref would
+not hear of it until that head moved again.
+
+- Each announcement carries `o`, `p` and `stamp` of its own head, and as
+  `seq` the count of distinct states at which that head last changed. A
+  repeat of one head therefore still reads as a repeat.
+- A ref that a later ref of its own head replaced is relayed again when it
+  returns. A ref of another head does not retire it.
+- The `holders` of a payload are those of its own head: the nodes that hold
+  a ref of that head, each with the newest one it holds. `server.holders`
+  names per node the ref it was last named holder of.
+- `seedLatestRef(ref)` seeds the head of `ref` when no client has set that
+  head yet.
+- `latestRef` is the ref relayed last, of any head; before any relay, the
+  first one seeded.
+- `headOf` must not throw and should return a small, bounded set of names:
+  the server keeps every head until it is torn down and repeats each on
+  every bootstrap, heartbeat and beacon. A relayed payload whose `r` is not
+  a string is dropped before it reaches `headOf`.
+- Omitted, every ref belongs to one head: the behaviour without the option.
 
 ### Stamps (one order for the fleet, from no clock)
 

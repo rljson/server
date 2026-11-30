@@ -333,4 +333,95 @@ describe('Server holders', () => {
       expect('holders' in b.bootstraps[0]).toBe(false);
     });
   });
+
+  // A route with several heads (`headOf`): a node holds a ref of each, and
+  // what it holds of one head says nothing about another.
+  describe('on a route with several heads', () => {
+    const headOf = (ref: string) => ref.split(':')[0];
+    const heldOf = (payloads: ConnectorPayload[]) =>
+      payloads.map((p) => [p.r, p.holders]);
+
+    it('names with each head the holders of that head', async () => {
+      await createServer({ headOf });
+      const a = await connect('node-a');
+      const b = await connect('node-b');
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'y:1' });
+      b.clientSide.emit(events.held, { r: 'x:1' });
+
+      expect(heldOf(b.received)).toEqual([
+        ['x:1', { 'node-a': 'x:1' }],
+        ['y:1', { 'node-a': 'y:1' }],
+      ]);
+      const c = await connect('node-c');
+      expect(heldOf(c.bootstraps)).toEqual([
+        ['x:1', { 'node-a': 'x:1', 'node-b': 'x:1' }],
+        ['y:1', { 'node-a': 'y:1' }],
+      ]);
+    });
+
+    it('moves a node on within the head of the newer ref only', async () => {
+      await createServer({ headOf });
+      const a = await connect('node-a');
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'y:1' });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:2' });
+
+      const b = await connect('node-b');
+      expect(heldOf(b.bootstraps)).toEqual([
+        ['y:1', { 'node-a': 'y:1' }],
+        ['x:2', { 'node-a': 'x:2' }],
+      ]);
+    });
+
+    it('names per node the ref it was named holder of last', async () => {
+      await createServer({ headOf });
+      const a = await connect('node-a');
+      const b = await connect('node-b');
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'y:1' });
+      b.clientSide.emit(events.held, { r: 'y:1' });
+      b.clientSide.emit(events.held, { r: 'x:1' });
+      expect(server.holders).toEqual({ 'node-a': 'y:1', 'node-b': 'x:1' });
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:2' });
+      expect(server.holders).toEqual({ 'node-a': 'x:2', 'node-b': 'x:1' });
+    });
+
+    it('drops a relayed payload whose ref is no string before headOf sees it', async () => {
+      await createServer({ headOf });
+      const a = await connect('node-a');
+      const b = await connect('node-b');
+
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 42 });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: '' });
+      a.clientSide.emit(route.flat, undefined);
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+
+      expect(b.received.map((p) => p.r)).toEqual(['x:1']);
+      expect(server.holders).toEqual({ 'node-a': 'x:1' });
+    });
+
+    it('names the holders of each head in the state beacon', async () => {
+      await createServer({ headOf, stateBeaconMs: 10 });
+      const a = await connect('node-a');
+      const b = await connect('node-b');
+      const beacons: ConnectorPayload[] = [];
+      b.clientSide.on(stateBeaconEvent(route.flat), (p: ConnectorPayload) =>
+        beacons.push(p),
+      );
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'x:1' });
+      a.clientSide.emit(route.flat, { o: 'o-a', r: 'y:1' });
+
+      await expect
+        .poll(() => heldOf(beacons.slice(-2)))
+        .toEqual([
+          ['x:1', { 'node-a': 'x:1' }],
+          ['y:1', { 'node-a': 'y:1' }],
+        ]);
+    });
+  });
 });
