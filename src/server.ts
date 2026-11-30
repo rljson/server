@@ -338,8 +338,8 @@ export class Server extends BaseNode {
   private readonly _db: Db;
 
   /**
-   * Lets clients read from the server's Io: one IoServer per client, so
-   * that the hooks learn which client asks, with the backpressure wrapper it
+   * Lets clients read and write the server's Io: one IoServer per client,
+   * so that the hooks learn which client asks, with the backpressure wrapper it
    * serves on, so `removeSocket` unregisters the very handlers `addSocket`
    * registered. Keyed by the client's raw `ioDown`.
    */
@@ -606,10 +606,9 @@ export class Server extends BaseNode {
 
     // Clients are served through a Db over the CURRENT multi: the view
     // follows every rebuild, so the Db never has to be replaced.
-    this._db = new Db(
-      liveView<Io>(() => this._ioMulti),
-      { events: options?.events },
-    );
+    this._db = new Db(liveView<Io>(() => this._ioMulti), {
+      events: options?.events,
+    });
 
     if (!this._disableLocalCache && this._localBs !== undefined) {
       const bsMultiBsLocal = {
