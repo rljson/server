@@ -23,8 +23,9 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
   hook of `server.db.events`.
 - **`server.db` sits on a live view of `_ioMulti`.** Rebuilding the multis
   needs no re-pointing of the `Db` or the `IoServer`s.
-- **The hub's own reads and writes stay outside the hooks** (`io`, `ownIo`), and so
-  does the network control: which ref goes to which client.
+- **The hub's own reads and writes stay outside the hooks** (`io`,
+  `ownIo`), and so does the network control: which ref goes to which
+  client.
 
 ## Peer reads (ONE-454)
 
