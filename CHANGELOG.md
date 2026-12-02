@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Built on the newest `@rljson` packages
+
+- `@rljson/db`, `@rljson/io` and `@rljson/rljson` are the newest
+  releases, all on `@rljson/rljson` 0.0.92, so an application that uses
+  this package gets one copy of each.
+- `pnpm run lint` type-checks first (`tsc --noEmit`): a type error fails
+  the lint, and with it the commit check.
+
 ### Client requests pass the event model of `@rljson/db`
 
 - **`server.db`:** clients read and write the hub's stores through a `Db`
