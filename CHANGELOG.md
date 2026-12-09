@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Uploads
+
+- **`ServerOptions.upload`** (`{ maxBatchBytes?, maxBatchRows?,
+  maxRowBytes? }`) switches uploads on. A guard on `server.db.events`
+  (`guardUploads`) refuses a client write above a limit, rows of
+  `tableCfgs`, and a different definition for a table the store has.
+- **The gate:** with uploads on, an announced ref is relayed only once the
+  local store holds everything under it (`MissingRows`). The sender is
+  answered on `gateEvent(route)` with a `GateAnswer`: `held`, the rows
+  still `missing`, or the `error` of `onRefArrived`.
+- **`Client.announce(ref)`** sends a ref and resolves with that answer.
+- Tests show that a `Client` reads the hub's rows by hash, by a where
+  query and its table definitions, also for tables its own store lacks.
+
 ### Built on the newest `@rljson` packages
 
 - `@rljson/db`, `@rljson/io` and `@rljson/rljson` are the newest

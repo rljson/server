@@ -61,6 +61,13 @@ export type {
 } from './route-member.ts';
 export type { StampOptions } from './ref-stamper.ts';
 export { Server } from './server.ts';
+export { gateEvent, guardUploads, uploadLimits } from './upload.ts';
+export type {
+  AnnounceOptions,
+  GateAnswer,
+  UploadLimits,
+  UploadOptions,
+} from './upload.ts';
 export type { ServerOptions } from './server.ts';
 export type { SocketLike, SocketNamespaceBundle } from './socket-bundle.ts';
 export { SocketIoBridge } from './socket-io-bridge.ts';

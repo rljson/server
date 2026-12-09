@@ -5,7 +5,7 @@
 // found in the LICENSE file in the root of this package.
 
 import { Bs, BsMem, BsMulti, BsMultiBs, BsPeer, BsServer } from '@rljson/bs';
-import { Db, DbEvents, stateBeaconEvent } from '@rljson/db';
+import { Db, DbEvents, MissingRows, stateBeaconEvent } from '@rljson/db';
 import {
   Io,
   IoMem,
@@ -42,6 +42,14 @@ import { RefStamper, StampOptions } from './ref-stamper.ts';
 import { noopLogger, ServerLogger } from './logger.ts';
 import { peerReadEvents } from './peer-reads.ts';
 import { liveView } from './live-view.ts';
+import {
+  GateAnswer,
+  gateEvent,
+  guardUploads,
+  UploadLimits,
+  uploadLimits,
+  UploadOptions,
+} from './upload.ts';
 import {
   normalizeSocketBundle,
   SocketLike,
@@ -273,6 +281,16 @@ export interface ServerOptions {
    * hooks, which lets everything pass.
    */
   events?: DbEvents;
+
+  /**
+   * Switches uploads on. Every write of a client is then held to the limits,
+   * and a table the server has keeps its definition. A ref a client
+   * announces is relayed only once the server's own store holds every row
+   * under it; the sender is answered on `gateEvent(route)` with a
+   * {@link GateAnswer}: `held`, or the rows still `missing`. Off when
+   * omitted. Needs the local cache.
+   */
+  upload?: UploadOptions;
 }
 
 // .............................................................................
@@ -454,6 +472,12 @@ export class Server extends BaseNode {
 
   // Archival hook (EventHub etc.)
   private _onRefArrived?: ServerOptions['onRefArrived'];
+
+  /** The upload limits; undefined while uploads are off. */
+  private _upload?: UploadLimits;
+
+  /** Finds what the local store lacks under an announced ref. */
+  private _missingRows?: MissingRows;
   private readonly _stamper?: RefStamper;
 
   // Bootstrap state
@@ -609,6 +633,18 @@ export class Server extends BaseNode {
     this._db = new Db(liveView<Io>(() => this._ioMulti), {
       events: options?.events,
     });
+
+    if (options?.upload) {
+      if (this._disableLocalCache) {
+        throw new Error(
+          'Server: Uploads need the local cache: ' +
+            'the server checks its own store before it relays a ref.',
+        );
+      }
+      this._upload = uploadLimits(options.upload);
+      this._missingRows = new MissingRows(this._localIo);
+      guardUploads(this._db.events, this._upload);
+    }
 
     if (!this._disableLocalCache && this._localBs !== undefined) {
       const bsMultiBsLocal = {
@@ -1214,6 +1250,10 @@ export class Server extends BaseNode {
           if (known && !(payload as { __origin?: string }).__origin) {
             downA.emit(this._events.stamp, { r: ref, stamp: known });
           }
+          // Relayed before, so it passed the gate then.
+          if (!(payload as { __origin?: string }).__origin) {
+            this._answerGate(downA, { r: ref, held: true });
+          }
           return;
         }
         if (senderId !== undefined && senderSeq !== undefined) {
@@ -1223,6 +1263,34 @@ export class Server extends BaseNode {
             this._lastSeqByOrigin.delete(oldest);
           }
         }
+
+        // The gate: with uploads on, a ref is relayed only once the local
+        // store holds everything under it. The sender is told what is
+        // missing and announces again after sending it.
+        if (this._missingRows) {
+          const missing = await this._missingRows.of(
+            ref,
+            this._upload!.maxBatchRows,
+          );
+          if (missing.length > 0) {
+            this._logger.warn('Server.Multicast', 'Incomplete ref held back', {
+              ref,
+              from: clientIdA,
+              missing: missing.length,
+            });
+            this._answerGate(downA, { r: ref, held: false, missing });
+            return;
+          }
+          // The same ref may have passed the gate while this one waited.
+          if (
+            this._multicastedRefsCurrent.has(ref) ||
+            this._multicastedRefsPrevious.has(ref)
+          ) {
+            this._answerGate(downA, { r: ref, held: true });
+            return;
+          }
+        }
+
         this._multicastedRefsCurrent.add(ref);
 
         // Retire the ref this one supersedes.
@@ -1311,6 +1379,11 @@ export class Server extends BaseNode {
               err,
               { ref, from: clientIdA, tenantId: senderTenantId },
             );
+            this._answerGate(downA, {
+              r: ref,
+              held: false,
+              error: String(err),
+            });
             return;
           }
         }
@@ -1370,6 +1443,8 @@ export class Server extends BaseNode {
         if (ackCollector && receiverCount === 0) {
           ackCollector();
         }
+
+        this._answerGate(downA, { r: ref, held: true });
       });
 
       // Register gap-fill listener for this client
@@ -1378,6 +1453,16 @@ export class Server extends BaseNode {
       }
     }
   };
+
+  /**
+   * Answers the sender of an announced ref, while uploads are on.
+   * @param down - The sender's socket.
+   * @param answer - The answer.
+   */
+  private _answerGate(down: SocketWithClientId, answer: GateAnswer) {
+    if (!this._upload) return;
+    down.emit(gateEvent(this._route.flat), answer);
+  }
 
   get route() {
     return this._route;

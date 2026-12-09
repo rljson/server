@@ -33,6 +33,18 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
   `ownIo`), and so does the network control: which ref goes to which
   client.
 
+## Uploads
+
+- **Uploads ride on the client writes through `server.db`.** The limits and
+  the table check are one write hook (`guardUploads`); never add a second
+  write channel for uploads.
+- **The gate runs before a ref joins the multicast set.** A held-back ref is
+  not remembered, so its next announcement is not suppressed as a
+  duplicate. Check the set again after the gate: the walk awaits.
+- **Every announced ref gets one answer on `gateEvent(route)`** while
+  uploads are on: `held`, `missing` or `error`. A path that drops a ref
+  without an answer leaves `Client.announce` waiting until its timeout.
+
 ## Peer reads (ONE-454)
 
 - **Peers stay inside the hub's slot.** `PeerFirstIo` / `PeerFirstBs` wrap the

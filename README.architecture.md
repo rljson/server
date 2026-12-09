@@ -194,6 +194,8 @@ The `Server` class acts as a central coordination point that:
 
 **Stamping (`stamp`):** With `ServerOptions.stamp`, a `RefStamper` gives each relayed ref a `RefStamp` `(domain, epoch, hub, n)` before anything else sees the ref, so the `onRefArrived` hook, the ref log (and with it every gap-fill), the forwarded payloads, the bootstrap and the state beacon carry the same one. A payload that arrives with a stamp keeps it, and a ref relayed again keeps the stamp it got while the stamper remembers it (`REF_STAMPER_MEMORY`, 10 000 refs). The fan-out skips the sender, so the server tells it on `${route}:stamp` — also when it suppresses a duplicate announcement, unless the payload is its own forward (`__origin`). The epoch is one more than the higher of the epoch in `stateFile` and `minEpoch`, written at construction; a carried stamp of this domain from the same epoch or a later one moves the stamper above it and restarts `n`. `raiseStampEpoch(minEpoch)` applies the same rule to an epoch the node heard as a client, for a server started before its node took office. Without `stamp`, a carried stamp is passed on unchanged and no `:stamp` notice is sent.
 
+**Uploads (`upload`):** With `ServerOptions.upload`, `guardUploads` adds a write hook to `server.db.events`: it refuses a client write above `maxBatchBytes` or `maxBatchRows`, a row above `maxRowBytes`, rows of `tableCfgs`, and a `createOrExtendTable` that would change the definition of a table the store has. The relay gets a gate: before a ref joins the multicast set, `MissingRows(localIo).of(ref, maxBatchRows)` must be empty. Otherwise the sender gets `{ r, held: false, missing }` on `gateEvent(route)` and the ref is neither relayed nor remembered, so the next announcement is not suppressed as a duplicate. After the gate the multicast set is checked again, since the walk awaits. A relayed ref, and a duplicate of one, is answered `{ r, held: true }`; a ref `onRefArrived` dropped, `{ r, held: false, error }`. `Client.announce(ref)` clears the connector's sent mark, sends the ref and waits for that answer. Uploads need the local cache.
+
 **Data Flow Architecture:**
 
 ```text
@@ -721,6 +723,7 @@ const result = await dbB.get(route, { _hash: ref });
 - ✅ Reference data (lookup tables, constants)
 - ✅ Bootstrapping data for new clients
 - ❌ NOT for client-specific operational data
+- ✅ Data uploaded on purpose to a server with `upload` on: the client writes it into the server's store and the ref is relayed once complete (see Uploads under Server)
 
 ### Pattern 5: Reference Passing Between Clients
 

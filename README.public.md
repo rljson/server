@@ -188,6 +188,7 @@ This is implemented with `IoMulti` and `BsMulti` internally, but the public API 
 - `isConnected` – whether the socket is currently connected (tracks `disconnect`/`connect` events)
 - `onDisconnect(callback)` – registers a callback that fires when the socket disconnects (receives the reason string)
 - `onReconnect(callback)` – registers a callback that fires when the socket reconnects after a previous disconnect
+- `announce(ref, { timeoutMs? })` – sends a ref to a server with uploads on and resolves with its `GateAnswer`: `held`, or the rows it still lacks (see [Uploads](#uploads))
 
 ### Server API
 
@@ -405,6 +406,7 @@ const server = new Server(route, io, bs, {
 | `headOf`                | undefined  | Names the head a ref belongs to, for a route that carries several independent histories; the server holds and repeats the latest ref of every head. See [Several heads on one route](#several-heads-on-one-route). |
 | `stamp`                 | undefined  | `{ domain, hub, stateFile?, minEpoch? }`. Stamps every ref this server relays with a `RefStamp`, so the fleet shares one order that no clock decides. See [Stamps](#stamps-one-order-for-the-fleet-from-no-clock). |
 | `events`                | new `DbEvents` | The event model of `server.db`. Its hooks see every read and write a client makes on the hub's stores. See [Hooks on client reads and writes](#hooks-on-client-reads-and-writes). |
+| `upload`                | undefined  | `{ maxBatchBytes?, maxBatchRows?, maxRowBytes? }`. Switches uploads on: limits on client writes, table definitions kept, and a ref relayed only once the local store holds everything under it. Needs the local cache. See [Uploads](#uploads). |
 
 ### Hooks on client reads and writes
 
@@ -430,6 +432,43 @@ const server = new Server(route, io, bs, { events });
 - The hub's own reads and writes through `server.io` and `server.ownIo` do not pass
   the hooks. The network control — which ref goes to which client — stays
   with the server.
+
+### Uploads
+
+With `upload`, a client can put data into the server's own store and have
+its ref relayed only once all of it is there:
+
+```ts
+const server = new Server(route, io, bs, {
+  upload: { maxBatchBytes: 900_000, maxBatchRows: 1000, maxRowBytes: 900_000 },
+});
+
+// On the client: write the rows, then announce the ref
+const hub = client.peerStores.io!;
+await hub.createOrExtendTable({ tableCfg });
+await hub.write({ data: batch });            // one bounded batch at a time
+const answer = await client.announce(ref);   // { r, held, missing?, error? }
+```
+
+- **Writes** go through `server.db`, as every client write does: the rows
+  land in the server's local store, with their hashes checked. A guard on
+  `server.db.events` (`guardUploads`) refuses a write above
+  `maxBatchBytes` or `maxBatchRows`, a row above `maxRowBytes` (naming its
+  table and hash), and rows of `tableCfgs`.
+- **Table definitions** go through `createOrExtendTable`. A table the server
+  lacks is created; a table it has keeps its definition, and a different one
+  is refused.
+- **The gate:** a ref a client announces is relayed only once
+  `MissingRows` of `@rljson/db` finds nothing missing under it in the local
+  store. The sender is answered on `gateEvent(route)` with a `GateAnswer`:
+  `{ r, held: true }` once relayed, `{ r, held: false, missing }` with up to
+  `maxBatchRows` missing rows, or `{ r, held: false, error }` when
+  `onRefArrived` dropped it. Announce again after sending what is missing.
+- Defaults: `maxBatchBytes` and `maxRowBytes` 900 000, `maxBatchRows` 1000.
+  A transport limit such as Socket.IO's `maxHttpBufferSize` must be above
+  `maxBatchBytes`.
+- Who may write at all is not decided here: refuse writes with a hook of
+  `server.db.events`.
 
 ## Client options
 

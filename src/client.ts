@@ -27,6 +27,7 @@ import { noopLogger, ServerLogger } from './logger.ts';
 import { PeerFirstBs } from './peer-first-bs.ts';
 import { PeerFirstIo } from './peer-first-io.ts';
 import { peerReadEvents, PeerReads, PeerReadsOptions } from './peer-reads.ts';
+import { AnnounceOptions, GateAnswer, gateEvent } from './upload.ts';
 import {
   connectorDuplexSocket,
   normalizeSocketBundle,
@@ -436,6 +437,53 @@ export class Client extends BaseNode {
    */
   onReconnect(callback: () => void): void {
     this._reconnectCallbacks.push(callback);
+  }
+
+  /**
+   * Announces a ref to a server that has uploads switched on, and waits for
+   * its answer: `held` once the server holds everything under the ref and
+   * relayed it, otherwise the rows it still lacks. Announcing the same ref
+   * again, after sending what was missing, is allowed.
+   *
+   * Write the rows first, through {@link peerStores}`.io`.
+   * @param ref - The ref.
+   * @param options - How long to wait.
+   * @returns The server's answer.
+   */
+  async announce(
+    ref: string,
+    options: AnnounceOptions = {},
+  ): Promise<GateAnswer> {
+    const connector = this._connector;
+    if (!connector) {
+      throw new Error('Client.announce: The client was created without a route.');
+    }
+
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    const down = normalizeSocketBundle(this._socketToServer).ioDown;
+    const event = gateEvent(this._route!.flat);
+
+    return new Promise<GateAnswer>((resolve, reject) => {
+      const onAnswer = (answer: GateAnswer) => {
+        if (answer?.r !== ref) return;
+        clearTimeout(timer);
+        down.off(event, onAnswer);
+        resolve(answer);
+      };
+      const timer = setTimeout(() => {
+        down.off(event, onAnswer);
+        reject(
+          new Error(
+            `Client.announce: The server did not answer "${ref}" within ` +
+              `${timeoutMs} ms. Are uploads switched on there?`,
+          ),
+        );
+      }, timeoutMs);
+
+      down.on(event, onAnswer);
+      connector.invalidateSent(ref);
+      connector.send(ref);
+    });
   }
 
   /**
