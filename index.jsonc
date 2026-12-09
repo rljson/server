@@ -35,6 +35,7 @@
     // "<repo-b>": "why / API"
     "usedBy": {
       "fs-agent": "Client (io/bs/socket) for file sync",
+      "uploader": "Client (peerStores.io, announce), uploadLimits, GateAnswer; Server with upload in its example",
       "mongo-agent": "Client for collection sync; Server in its mesh tests, with headOf",
       "cos-one-client": "Node (port transport, hub stores, members), Server, Client"
     }
