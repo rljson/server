@@ -1265,10 +1265,12 @@ describe('Node', () => {
       await node.start();
       await electHub(node, []);
       /** Lets a connection arrive; records the refusals it is sent. */
-      const arrive = (handshake: PortHandshake) => {
+      const arrive = (handshake: PortHandshake, { connected = true } = {}) => {
         const [serverSide, clientSide] = createSocketPair();
-        serverSide.connect();
-        clientSide.connect();
+        if (connected) {
+          serverSide.connect();
+          clientSide.connect();
+        }
         const refusals: SyncGroupRefusal[] = [];
         clientSide.on(syncGroupEvents.refused, (r: SyncGroupRefusal) =>
           refusals.push(r),
@@ -1307,9 +1309,9 @@ describe('Node', () => {
         new Set(authorizeSubscription.mock.calls.map((c) => JSON.stringify(c))),
       ).toEqual(
         new Set([
-          JSON.stringify([alice, 'groupA']),
-          JSON.stringify([bob, 'groupA']),
-          JSON.stringify([bob, 'groupB']),
+          JSON.stringify([alice, 'groupA', 'aTree']),
+          JSON.stringify([bob, 'groupA', 'aTree']),
+          JSON.stringify([bob, 'groupB', 'aTree']),
         ]),
       );
       expect(
@@ -1528,8 +1530,10 @@ describe('Node', () => {
         subject: alice,
       });
 
-      await vi.waitFor(() => expect(node.subscriptionCount).toBe(1));
-      expect(node.hubRoutes!.server('aTree', 'groupA')!.clients.size).toBe(1);
+      await vi.waitFor(() =>
+        expect(node.hubRoutes!.server('aTree', 'groupA')?.clients.size).toBe(1),
+      );
+      expect(node.subscriptionCount).toBe(1);
       expect(accepted.refusals).toEqual([]);
 
       accepted.serverSide.disconnect();
@@ -1563,6 +1567,183 @@ describe('Node', () => {
         ),
       );
       expect(node.subscriptionCount).toBe(0);
+    });
+
+    it('rechecks every subscription at once, and cuts them in the order they were kept', async () => {
+      let rechecking = false;
+      const rechecks: ((verdict: PortVerdict) => void)[] = [];
+      const { node, arrive } = await ungatedHub({
+        syncGroups: {
+          authorizeSubscription: () =>
+            !rechecking ||
+            new Promise<PortVerdict>((resolve) => rechecks.push(resolve)),
+        },
+      });
+      const group = { treeKeys: ['aTree'], syncGroupId: 'groupA' };
+      arrive({ ...group, subject: alice });
+      arrive({ ...group, subject: bob });
+      await vi.waitFor(() =>
+        expect(node.hubRoutes!.server('aTree', 'groupA')?.clients.size).toBe(2),
+      );
+
+      rechecking = true;
+      const cuts = node.recheckSubscriptions();
+      // Both are asked before either answers.
+      await vi.waitFor(() => expect(rechecks).toHaveLength(2));
+      rechecks[1]({ allowed: false, reason: 'second' });
+      rechecks[0]({ allowed: false, reason: 'first' });
+
+      expect(
+        (await cuts).map(({ subject, reason }) => [subject, reason]),
+      ).toEqual([
+        [alice, 'first'],
+        [bob, 'second'],
+      ]);
+      expect(node.hubRoutes!.server('aTree', 'groupA')!.clients.size).toBe(0);
+    });
+
+    describe('a connection while it is set up', () => {
+      /** A promise the test settles. */
+      const deferred = <T>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((r) => (resolve = r));
+        return { promise, resolve };
+      };
+
+      /** Lets every pending callback run. */
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+      /** A hub whose servers get their stores only once `stores` settles. */
+      const slowStoresHub = async (allowed: Set<string>) => {
+        const stores = deferred<void>();
+        const createStores = vi.fn(async () => {
+          await stores.promise;
+          return HubRoutes.example()['_options'].createStores('aTree');
+        });
+        const hub = await ungatedHub({
+          syncGroups: { authorizeSubscription: allowing(allowed) },
+          hub: { createStores },
+        });
+        const removeSocket = vi.spyOn(hub.node.hubRoutes!, 'removeSocket');
+        return { ...hub, stores, createStores, removeSocket };
+      };
+
+      it('is cut by a recheck while its arrival is checked, and never served', async () => {
+        let rechecking = false;
+        const arrivals: ((verdict: boolean | PortVerdict) => void)[] = [];
+        const authorizeSubscription = vi.fn(
+          (): PortVerdict | Promise<boolean | PortVerdict> =>
+            rechecking
+              ? { allowed: false, reason: 'revoked' }
+              : new Promise((resolve) => arrivals.push(resolve)),
+        );
+        const { node, arrive } = await ungatedHub({
+          syncGroups: { authorizeSubscription },
+        });
+        const addSocket = vi.spyOn(node.hubRoutes!, 'addSocket');
+        const group = { treeKeys: ['aTree'], syncGroupId: 'groupA' };
+        const allowedLater = arrive({ ...group, subject: alice });
+        const refusedLater = arrive({ ...group, subject: bob });
+        expect(node.subscriptionCount).toBe(2);
+
+        rechecking = true;
+        const cut = { syncGroupId: 'groupA', treeKey: 'aTree' };
+        expect(await node.recheckSubscriptions()).toEqual([
+          { ...cut, subject: alice, reason: 'revoked' },
+          { ...cut, subject: bob, reason: 'revoked' },
+        ]);
+        arrivals[0](true);
+        arrivals[1]({ allowed: false, reason: 'not now' });
+        await settle();
+
+        expect(addSocket).not.toHaveBeenCalled();
+        expect(node.subscriptionCount).toBe(0);
+        for (const { serverSide, refusals } of [allowedLater, refusedLater]) {
+          expect(serverSide.connected).toBe(false);
+          expect(refusals).toEqual([{ ...cut, reason: 'revoked' }]);
+        }
+        expect(authorizeSubscription).toHaveBeenCalledWith(
+          alice,
+          'groupA',
+          'aTree',
+        );
+      });
+
+      it('is cut by a recheck while the hub adds it, and taken off its server', async () => {
+        const allowed = new Set(['alice']);
+        const { node, arrive, stores, createStores, removeSocket } =
+          await slowStoresHub(allowed);
+        const arrived = arrive({
+          treeKeys: ['aTree'],
+          syncGroupId: 'groupA',
+          subject: alice,
+        });
+        await vi.waitFor(() => expect(createStores).toHaveBeenCalled());
+
+        allowed.delete('alice');
+        expect(await node.recheckSubscriptions()).toEqual([
+          {
+            syncGroupId: 'groupA',
+            treeKey: 'aTree',
+            subject: alice,
+            reason: 'revoked',
+          },
+        ]);
+        // Not on a server yet: nothing to take off.
+        expect(removeSocket).not.toHaveBeenCalled();
+        expect(arrived.serverSide.connected).toBe(false);
+        expect(arrived.refusals).toEqual([
+          { reason: 'revoked', syncGroupId: 'groupA', treeKey: 'aTree' },
+        ]);
+
+        stores.resolve();
+        await vi.waitFor(() =>
+          expect(removeSocket).toHaveBeenCalledWith(
+            arrived.serverSide,
+            'aTree',
+            'groupA',
+          ),
+        );
+        expect(node.hubRoutes!.server('aTree', 'groupA')!.clients.size).toBe(0);
+        expect(node.subscriptionCount).toBe(0);
+      });
+
+      it('leaves nothing behind when it disconnects while the hub adds it', async () => {
+        const { node, arrive, stores, createStores, removeSocket } =
+          await slowStoresHub(new Set(['alice']));
+        const arrived = arrive({
+          treeKeys: ['aTree'],
+          syncGroupId: 'groupA',
+          subject: alice,
+        });
+        await vi.waitFor(() => expect(createStores).toHaveBeenCalled());
+        expect(node.subscriptionCount).toBe(1);
+
+        arrived.serverSide.disconnect();
+        stores.resolve();
+
+        await vi.waitFor(() => expect(removeSocket).toHaveBeenCalled());
+        expect(node.hubRoutes!.server('aTree', 'groupA')!.clients.size).toBe(0);
+        expect(node.subscriptionCount).toBe(0);
+        expect(await node.recheckSubscriptions()).toEqual([]);
+      });
+
+      it('leaves nothing behind when it disconnected before it arrived', async () => {
+        const { node, arrive } = await ungatedHub({
+          syncGroups: { authorizeSubscription: allowing(new Set(['alice'])) },
+        });
+        const addSocket = vi.spyOn(node.hubRoutes!, 'addSocket');
+
+        arrive(
+          { treeKeys: ['aTree'], syncGroupId: 'groupA', subject: alice },
+          { connected: false },
+        );
+        expect(node.subscriptionCount).toBe(0);
+        await settle();
+
+        expect(addSocket).not.toHaveBeenCalled();
+        expect(node.subscriptionCount).toBe(0);
+      });
     });
 
     it('refuses a second member of a route in one sync group, and removes one by its sync group', async () => {

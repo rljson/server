@@ -7,8 +7,10 @@
 - **`NodeConfig.syncGroups`** switches the hub service into sync group mode.
   Every hub connection names a sync group and a subject in its handshake
   (`PortHandshake.syncGroupId`, `subject`) and exactly one route;
-  `authorizeSubscription(subject, syncGroupId)` decides whether it may
-  subscribe. A connection without a sync group or a subject is refused.
+  `authorizeSubscription(subject, syncGroupId, treeKey)` decides whether it
+  may subscribe to that route; the tree key lets an app refuse routes it does
+  not serve, so a subject cannot make the hub create servers for invented
+  routes. A connection without a sync group or a subject is refused.
   Without `syncGroups`, a hub connection that names a sync group is refused
   with `sync groups are not enabled`; everything else is unchanged.
 - **Refusals carry their reason.** The port check answers a boolean as before
@@ -16,9 +18,11 @@
   promise, for sync group connections; a transport refuses with the reason in
   its connect error. A connection refused after it arrived is sent
   `syncGroupEvents.refused` with the reason before it is disconnected.
-- **`node.recheckSubscriptions()`** asks `authorizeSubscription` again for
-  every live sync group connection and cuts the refused ones: off their
-  server, refusal sent, disconnected. It returns what it cut. The connecting
+- **`node.recheckSubscriptions()`** asks `authorizeSubscription` again, in
+  parallel, for every sync group connection — those still being set up
+  included — and cuts the refused ones: off their server, refusal sent,
+  disconnected. A connection cut while it is set up is never served. It
+  returns what it cut, in the order the connections arrived. The connecting
   node emits `'sync-group-refused'`.
 - **`HubRoutes`** keeps a server per sync group and route, each with stores
   of its own: `addSocket(socket, treeKeys, { syncGroupId, subject })`,

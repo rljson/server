@@ -323,7 +323,10 @@ describe('Nodes over real Socket.IO', () => {
     })) as SocketIoBridge;
     const refusals: unknown[] = [];
     socket.on(syncGroupEvents.refused, (r: unknown) => refusals.push(r));
-    await vi.waitFor(() => expect(hub.subscriptionCount).toBe(1));
+    await vi.waitFor(() =>
+      expect(hub.hubRoutes!.server(treeKey, 'groupA')?.clients.size).toBe(1),
+    );
+    expect(hub.subscriptionCount).toBe(1);
 
     // Later: the reason arrives as an event before the disconnect.
     allowed.delete('alice');

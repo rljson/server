@@ -24,7 +24,7 @@ found in the LICENSE file in the root of this package.
 - Give every sync group a `Server` of its own per route, with stores of its
   own, instead of filtering inside one server.
 - Let the handshake name the sync group and a subject, and let the host
-  decide with `authorizeSubscription(subject, syncGroupId)`.
+  decide with `authorizeSubscription(subject, syncGroupId, treeKey)`.
 - Send the reason of every refusal back to the connecting side.
 - Let the host check again later, when memberships changed.
 - Keep the legacy route map and the `tenantId` path as they were.
@@ -46,6 +46,9 @@ flowchart LR
 - `authorizeSubscription` answers a boolean or `{ allowed, reason? }`,
   possibly as a promise. A refusal without a reason is sent as
   `subscription refused`, a check that throws as `subscription check failed`.
+- It gets the route as its third argument: the host refuses routes it does
+  not serve, so a subject cannot make the hub create servers for invented
+  routes.
 - Without `syncGroups`, a connection that names a sync group is refused with
   `sync groups are not enabled`; all else works as before.
 
@@ -82,10 +85,14 @@ flowchart LR
 
 ## Check again later
 
-- `node.recheckSubscriptions()` asks `authorizeSubscription` again for every
-  live sync group connection.
+- `node.recheckSubscriptions()` asks `authorizeSubscription` again, in
+  parallel, for every sync group connection — those still being set up
+  included.
 - It cuts the refused ones: off their server, refusal sent, disconnected,
-  and returns what it cut. `subscriptionCount` counts the live ones.
+  and returns what it cut. `subscriptionCount` counts the kept ones.
+- A revocation takes effect when the host calls `recheckSubscriptions()`.
+  The node keeps a connection from the moment it arrives, so one still
+  being set up is cut as well and never served.
 
 ## Result
 
@@ -102,4 +109,5 @@ flowchart LR
   verify it, e.g. as a signed token.
 - One connection subscribes to one sync group only.
 - Connections are not measured per sync group or subject.
-- The servers of a sync group live until the hub service is torn down.
+- The servers of a sync group live until the hub service is torn down;
+  refusing unknown routes bounds them, releasing them is still open.

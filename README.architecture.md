@@ -138,7 +138,7 @@ port check (PortTransport.accept)
   not hub                      → false
   no syncGroups configured     → true, or { allowed: false, 'sync groups are not enabled' }
   syncGroups configured        → no group / no subject / not one route → refused
-                                 else authorizeSubscription(subject, syncGroupId)
+                                 else authorizeSubscription(subject, syncGroupId, treeKey)
                 │ allowed
                 ▼
 HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
@@ -170,10 +170,20 @@ HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
    syncGroupId)`, so one node can take part in a route in several sync
    groups. A member's peer reads name its sync group, so a peer reaches the
    member of the same sync group.
-4. **Recheck.** The node keeps every live sync group connection with its
-   subject; `recheckSubscriptions()` asks `authorizeSubscription` again,
-   removes each refused connection from its server
-   (`HubRoutes.removeSocket`), sends the refusal and disconnects it.
+4. **Recheck.** The node keeps every sync group connection with its subject
+   from the moment it arrives — before the arrival check and the hub's
+   `addSocket`, the two awaits of its setup — and drops it on its
+   `disconnect` (one already disconnected at once: Socket.IO does not replay
+   it). `recheckSubscriptions()` asks `authorizeSubscription` for all of
+   them in parallel, then takes the refused ones out in one step, removes
+   those already on their server (`HubRoutes.removeSocket`), sends the
+   refusal and disconnects them. After each await the setup looks whether
+   it is still kept; a connection cut or disconnected meanwhile stops there
+   and, if the hub had added it, is taken off its server. So a revocation
+   cannot slip between the arrival check and the recheck.
+5. **The check sees the route.** `authorizeSubscription` gets the tree key
+   as its third argument, so an app can refuse routes it does not serve: a
+   subject cannot make the hub create servers for invented routes.
 
 **Open (not in this package yet):**
 
@@ -185,7 +195,10 @@ HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
   into one connection is not supported.
 - Connections are not measured per sync group or subject.
 - The servers of a sync group live until the hub service is torn down; a
-  sync group without connections is not released.
+  sync group without connections is not released. Refusing unknown routes
+  in `authorizeSubscription` bounds them; releasing them is still open.
+- A revocation takes effect when the app calls `recheckSubscriptions()`,
+  not by itself.
 
 `ChannelSocket` is an `@rljson/io` `Socket` over a message channel — a child
 process, `process` in the child, a worker port. Events with a callback are

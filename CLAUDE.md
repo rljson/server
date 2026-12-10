@@ -88,6 +88,17 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
   promise: a legacy connection is decided synchronously, as before.
 - **A refusal carries its reason:** in the transport's connect error, or as
   `syncGroupEvents.refused` before a disconnect (arrival, recheck).
+- **A subscription is kept before its first await.** `_onConnection` puts a
+  sync group connection into `_subscriptions` (with its `disconnect`
+  listener, and drops one already disconnected) before the arrival check,
+  and looks after every await whether it is still there: a recheck or a
+  disconnect may have taken it out. Never move the registration behind an
+  await — a recheck in between would miss it and a revoked subject keep
+  access. A recheck removes from the hub only what the hub added (`added`);
+  the setup removes the rest itself.
+- **`authorizeSubscription(subject, syncGroupId, treeKey)`** gets the route
+  at the handshake, on arrival and in the recheck, which asks all in
+  parallel and cuts in the order they were kept.
 - **Not checked, by design for now:** peer reads, the subject itself (the
   transport verifies it). See README.architecture.md, Sync groups.
 

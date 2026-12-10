@@ -983,8 +983,8 @@ A member is a `RouteMember`: `start(context)`, `stop()`, `servePeer(socket)`,
 | `node.openPort()`      | Open them again                                             |
 | `node.addMember(m)`    | Take part in a route from now on; starts on the current hub |
 | `node.removeMember(k, g?)` | Leave a route — of sync group `g`, if given: its member stops and is closed |
-| `node.recheckSubscriptions()` | Sync group mode: ask `authorizeSubscription` again for every live connection and cut the refused ones; returns the cuts |
-| `node.subscriptionCount` | Live hub connections of sync groups                       |
+| `node.recheckSubscriptions()` | Sync group mode: ask `authorizeSubscription` again for every connection, those still being set up included, and cut the refused ones; returns the cuts |
+| `node.subscriptionCount` | Hub connections of sync groups, those still being set up included |
 | `node.networkManager`  | The network manager (manual hub assignment, exclusions)     |
 | `node.on/off(event)`   | `'role-changed'`, `'hub-changed'`, `'ready'` (every member runs on the hub — after a move, or once the last failed start succeeded on its retry), `'stopped'`, `'sync-group-refused'` (the hub cut a member's sync group connection)   |
 
@@ -1022,8 +1022,9 @@ const node = new Node(
     // …
     syncGroups: {
       // boolean | { allowed, reason? } | a promise of either
-      authorizeSubscription: async (subject, syncGroupId) =>
-        (await members(syncGroupId)).includes(subject.user as string) || {
+      authorizeSubscription: async (subject, syncGroupId, treeKey) =>
+        (servedRoutes.has(treeKey) &&
+          (await members(syncGroupId)).includes(subject.user as string)) || {
           allowed: false,
           reason: 'not a member of this sync group',
         },
@@ -1038,9 +1039,18 @@ const cut = await node.recheckSubscriptions(); // [{ syncGroupId, treeKey, subje
 
 - A hub connection must name a sync group and a subject in its handshake
   (`{ treeKeys: [treeKey], syncGroupId, subject }`), and exactly one route;
-  `authorizeSubscription` decides on everything else. A refusal without a
+  `authorizeSubscription(subject, syncGroupId, treeKey)` decides on
+  everything else. A refusal without a
   reason is sent as `subscription refused`, a check that throws as
   `subscription check failed`.
+- **Refuse the routes you do not serve.** The hub creates a sync group's
+  server of a route on its first connection; a check that ignores `treeKey`
+  lets a subject make the hub create servers for invented routes. Servers of
+  a sync group are not released yet.
+- A revoked subscription stays until the app calls `recheckSubscriptions()`.
+  It asks for every connection the node keeps, those still being set up
+  included, all at once; a connection cut while it is set up is never
+  served.
 - Without `syncGroups`, a hub connection that names a sync group is refused
   with `sync groups are not enabled`; everything else works as before.
 - Peer reads are not checked.

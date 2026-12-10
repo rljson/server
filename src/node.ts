@@ -202,17 +202,22 @@ export interface SyncGroupCut {
  */
 export interface SyncGroupsConfig {
   /**
-   * Decides whether a subject may subscribe to a sync group. Asked when a
-   * connection is checked — at its handshake and again when it arrives — and
-   * on every {@link Node.recheckSubscriptions}: keep it cheap and free of side
-   * effects. A refusal without a reason is sent as `subscription refused`; a
-   * check that throws refuses with `subscription check failed`.
+   * Decides whether a subject may subscribe to a route of a sync group. Asked
+   * when a connection is checked — at its handshake and again when it arrives
+   * — and on every {@link Node.recheckSubscriptions}: keep it cheap and free
+   * of side effects. A refusal without a reason is sent as
+   * `subscription refused`; a check that throws refuses with
+   * `subscription check failed`.
+   * Refusing a route the app does not serve keeps a subject from making the
+   * hub create servers for invented routes.
    * @param subject - Who the connection acts for, as its handshake says.
    * @param syncGroupId - The sync group it subscribes to.
+   * @param treeKey - The route it names.
    */
   authorizeSubscription: (
     subject: Json,
     syncGroupId: string,
+    treeKey: string,
   ) => boolean | PortVerdict | Promise<boolean | PortVerdict>;
 }
 
@@ -562,7 +567,10 @@ export class Node {
     return this._members;
   }
 
-  /** How many hub connections of sync groups this node serves right now. */
+  /**
+   * How many hub connections of sync groups this node keeps right now — those
+   * still being set up included.
+   */
   get subscriptionCount(): number {
     return this._subscriptions.size;
   }
@@ -651,30 +659,46 @@ export class Node {
   // ...........................................................................
 
   /**
-   * Asks `authorizeSubscription` again for every live hub connection of a
-   * sync group, and cuts each one it refuses now: the connection leaves its
-   * server, is sent the refusal on `syncGroupEvents.refused` and is
-   * disconnected. Without sync group mode there is nothing to check.
-   * @returns The subscriptions it cut.
+   * Asks `authorizeSubscription` again for every hub connection of a sync
+   * group — those still being set up included — and cuts each one it refuses
+   * now: the connection leaves its server, is sent the refusal on
+   * `syncGroupEvents.refused` and is disconnected. One still being set up is
+   * never served. The checks run in parallel. Without sync group mode there
+   * is nothing to check.
+   * @returns The subscriptions it cut, in the order they were kept.
    */
   async recheckSubscriptions(): Promise<SyncGroupCut[]> {
     const syncGroups = this._config.syncGroups;
     if (!syncGroups) return [];
+    const subscriptions = [...this._subscriptions];
+    const verdicts = await Promise.all(
+      subscriptions.map(({ subject, syncGroupId, treeKey }) =>
+        this._authorize(syncGroups, subject, syncGroupId, treeKey),
+      ),
+    );
+    // Taken out at once, before the next await, so a connection being set up
+    // sees it is cut. One gone meanwhile disconnected, or the port closed.
+    const refused = subscriptions.flatMap((subscription, i) =>
+      !verdicts[i].allowed && this._subscriptions.delete(subscription)
+        ? [{ subscription, reason: verdicts[i].reason as string }]
+        : [],
+    );
     const cuts: SyncGroupCut[] = [];
-    for (const subscription of [...this._subscriptions]) {
-      const { socket, treeKey, syncGroupId, subject } = subscription;
-      const verdict = await this._authorize(syncGroups, subject, syncGroupId);
-      // Gone meanwhile: it disconnected, or the port closed.
-      if (verdict.allowed || !this._subscriptions.delete(subscription)) {
-        continue;
-      }
-      const reason = verdict.reason as string;
+    for (const { subscription, reason } of refused) {
+      const { socket, treeKey, syncGroupId, subject, added } = subscription;
       this._logger.info('Node', 'Subscription cut', {
         syncGroupId,
         treeKey,
         reason,
       });
-      await (this._hub as HubRoutes).removeSocket(socket, treeKey, syncGroupId);
+      // One not added yet is taken off by its own setup once that finishes.
+      if (added) {
+        await (this._hub as HubRoutes).removeSocket(
+          socket,
+          treeKey,
+          syncGroupId,
+        );
+      }
       Node._refuse(socket, { reason, syncGroupId, treeKey });
       cuts.push({ syncGroupId, treeKey, subject, reason });
     }
@@ -805,26 +829,29 @@ export class Node {
     if (treeKeys?.length !== 1) {
       return refused('a sync group connection names exactly one route');
     }
-    return this._authorize(syncGroups, subject, syncGroupId);
+    return this._authorize(syncGroups, subject, syncGroupId, treeKeys[0]);
   }
 
   // ...........................................................................
   /**
-   * Asks the app whether a subject may subscribe to a sync group.
+   * Asks the app whether a subject may subscribe to a route of a sync group.
    * @param syncGroups - Sync group mode.
    * @param subject - Who the connection acts for.
    * @param syncGroupId - The sync group.
+   * @param treeKey - The route.
    * @returns The verdict; a refusal always with a reason.
    */
   private async _authorize(
     syncGroups: SyncGroupsConfig,
     subject: Json,
     syncGroupId: string,
+    treeKey: string,
   ): Promise<PortVerdict> {
     try {
       const answer = await syncGroups.authorizeSubscription(
         subject,
         syncGroupId,
+        treeKey,
       );
       const verdict =
         typeof answer === 'boolean' ? { allowed: answer } : answer;
@@ -873,11 +900,23 @@ export class Node {
     // A transport that cannot refuse in its handshake still has this. Only a
     // sync group connection waits for its verdict: any other is decided at
     // once, as before sync groups existed.
+    const hub = this._hub as HubRoutes;
     const check = this._check(handshake);
+    // A sync group connection is kept from here on, before its first await, so
+    // a recheck that runs while it is set up sees it — and may cut it.
+    const subscription =
+      check instanceof Promise
+        ? this._keepSubscription(socket, handshake)
+        : undefined;
+    /** Cut by a recheck, which refused it already, or disconnected. */
+    const gone = () =>
+      subscription !== undefined && !this._subscriptions.has(subscription);
     const decided = check instanceof Promise ? await check : check;
     const verdict =
       typeof decided === 'boolean' ? { allowed: decided } : decided;
+    if (gone()) return;
     if (!verdict.allowed) {
+      if (subscription) this._subscriptions.delete(subscription);
       if (verdict.reason === undefined) Node._disconnect(socket);
       else {
         Node._refuse(socket, {
@@ -890,37 +929,52 @@ export class Node {
 
     const { syncGroupId, subject, treeKeys } = handshake;
     try {
-      const hub = this._hub as HubRoutes;
       if (syncGroupId === undefined) await hub.addSocket(socket, treeKeys);
       else await hub.addSocket(socket, treeKeys, { syncGroupId, subject });
     } catch (error) {
+      if (subscription) this._subscriptions.delete(subscription);
       this._logger.error('Node', 'Adding a route client failed', error, {
         treeKeys,
       });
       Node._disconnect(socket);
       return;
     }
-    if (syncGroupId !== undefined) {
-      this._keepSubscription({
-        socket,
-        treeKey: (treeKeys as string[])[0],
-        syncGroupId,
-        subject: subject as Json,
-      });
+    if (!subscription) return;
+    if (gone()) {
+      // It must not stay served: take it off the server it just joined.
+      await hub.removeSocket(socket, subscription.treeKey, syncGroupId);
+      return;
     }
+    subscription.added = true;
   }
 
   // ...........................................................................
   /**
    * Keeps a sync group connection for {@link recheckSubscriptions} until it
-   * disconnects.
-   * @param subscription - The connection, what it subscribed to, for whom.
+   * disconnects — one that is gone already only for a moment.
+   * @param socket - The connection.
+   * @param handshake - What it subscribes to, for whom.
+   * @returns The subscription; not added to the hub yet.
    */
-  private _keepSubscription(subscription: Subscription): void {
+  private _keepSubscription(
+    socket: SocketLike,
+    handshake: PortHandshake,
+  ): Subscription {
+    const subscription: Subscription = {
+      socket,
+      treeKey: (handshake.treeKeys as string[])[0],
+      syncGroupId: handshake.syncGroupId as string,
+      subject: handshake.subject as Json,
+      added: false,
+    };
     this._subscriptions.add(subscription);
-    normalizeSocketBundle(subscription.socket).ioUp.on('disconnect', () => {
+    const { ioUp } = normalizeSocketBundle(socket);
+    ioUp.on('disconnect', () => {
       this._subscriptions.delete(subscription);
     });
+    // A disconnect before the listener is not replayed.
+    if (ioUp.connected === false) this._subscriptions.delete(subscription);
+    return subscription;
   }
 
   // ...........................................................................
@@ -1457,4 +1511,7 @@ interface Subscription {
 
   /** Who it acts for. */
   readonly subject: Json;
+
+  /** Whether the hub added it to its server; false while it is set up. */
+  added: boolean;
 }
