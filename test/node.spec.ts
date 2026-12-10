@@ -5,6 +5,7 @@
 // found in the LICENSE file in the root of this package.
 
 import { createSocketPair } from '@rljson/io';
+import { Json } from '@rljson/json';
 import { ConnectorPayload } from '@rljson/rljson';
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -20,11 +21,15 @@ import {
   NodeDeps,
   PortHandshake,
   PortTransport,
+  PortVerdict,
+  SyncGroupRefusal,
+  syncGroupEvents,
 } from '../src/node.ts';
 import {
   ClientRoute,
   RouteMember,
   RouteMemberContext,
+  RouteSyncGroup,
 } from '../src/route-member.ts';
 import { SocketLike } from '../src/socket-bundle.ts';
 
@@ -49,7 +54,10 @@ class ScriptedMember implements RouteMember {
   /** While set, a start waits for it. */
   hold?: Promise<void>;
 
-  constructor(readonly treeKey = 'aTree') {}
+  constructor(
+    readonly treeKey = 'aTree',
+    readonly syncGroup?: RouteSyncGroup,
+  ) {}
 
   async start(context: RouteMemberContext) {
     this.starts++;
@@ -1216,6 +1224,458 @@ describe('Node', () => {
           ),
         { timeout: 2000 },
       );
+    });
+  });
+
+  // ...........................................................................
+  describe('sync groups', () => {
+    const alice = { user: 'alice' };
+    const bob = { user: 'bob' };
+
+    /** A member of a sync group over in-memory stores. */
+    const groupMember = (subject: Json, syncGroupId = 'groupA') =>
+      ClientRoute.example({
+        treeKey: 'aTree',
+        syncGroup: { syncGroupId, subject },
+      });
+
+    /** Allows the subjects named in `allowed`; refuses the others. */
+    const allowing = (allowed: Set<string>) =>
+      vi.fn(
+        (subject: Json): boolean | PortVerdict =>
+          allowed.has(subject.user as string) || {
+            allowed: false,
+            reason: 'revoked',
+          },
+      );
+
+    /** A hub on a transport that lets every connection through. */
+    const ungatedHub = async (config: Partial<NodeConfig>) => {
+      let handler: (s: SocketLike, h: PortHandshake) => void = () => undefined;
+      const node = createNode(
+        { members: [], ...config },
+        {
+          createPortTransport: async () => ({
+            accept: () => undefined,
+            onConnection: (h) => (handler = h),
+            close: async () => undefined,
+          }),
+        },
+      );
+      await node.start();
+      await electHub(node, []);
+      /** Lets a connection arrive; records the refusals it is sent. */
+      const arrive = (handshake: PortHandshake) => {
+        const [serverSide, clientSide] = createSocketPair();
+        serverSide.connect();
+        clientSide.connect();
+        const refusals: SyncGroupRefusal[] = [];
+        clientSide.on(syncGroupEvents.refused, (r: SyncGroupRefusal) =>
+          refusals.push(r),
+        );
+        handler(serverSide, handshake);
+        return { serverSide, refusals };
+      };
+      return { node, arrive };
+    };
+
+    it('connects each member to the server of its sync group, with its subject', async () => {
+      const authorizeSubscription = vi.fn(async () => true);
+      const hub = createNode({
+        syncGroups: { authorizeSubscription },
+        members: [groupMember(alice)],
+      });
+      const other = createNode({
+        members: [groupMember(bob), groupMember(bob, 'groupB')],
+      });
+      await hub.start();
+      await other.start();
+      await electHub(hub, [hub, other]);
+
+      const routes = hub.hubRoutes!;
+      await vi.waitFor(() => {
+        expect(routes.server('aTree', 'groupA')?.clients.size).toBe(2);
+        expect(routes.server('aTree', 'groupB')?.clients.size).toBe(1);
+      });
+      expect(routes.servers.size).toBe(0);
+      expect(hub.subscriptionCount).toBe(3);
+      expect([...other.members.keys()]).toEqual([
+        Node.memberKey('aTree', 'groupA'),
+        Node.memberKey('aTree', 'groupB'),
+      ]);
+      expect(
+        new Set(authorizeSubscription.mock.calls.map((c) => JSON.stringify(c))),
+      ).toEqual(
+        new Set([
+          JSON.stringify([alice, 'groupA']),
+          JSON.stringify([bob, 'groupA']),
+          JSON.stringify([bob, 'groupB']),
+        ]),
+      );
+      expect(
+        ports.log.find((e) => e.handshake.syncGroupId === 'groupB')!.handshake,
+      ).toEqual({ treeKeys: ['aTree'], syncGroupId: 'groupB', subject: bob });
+    });
+
+    it('gives a member of a sync group its sync group and subject, for its hub and its peers', async () => {
+      const syncGroup = { syncGroupId: 'groupA', subject: alice };
+      const scripted = new ScriptedMember('aTree', syncGroup);
+      const syncGroups = { authorizeSubscription: () => true };
+      const a = createNode({ syncGroups, peerReads: { timeoutMs: 100 } });
+      const b = createNode({ peerReads: { timeoutMs: 100 } });
+      const c = createNode({
+        members: [scripted],
+        peerReads: { timeoutMs: 100 },
+      });
+      await a.start();
+      await b.start();
+      await c.start();
+      await electHub(a, [a, b, c]);
+      await vi.waitFor(() =>
+        expect(scripted.contexts.length).toBeGreaterThan(0),
+      );
+      await vi.waitFor(() =>
+        expect(c.networkManager.resolvePeerAddress(b.nodeId!)).not.toBeNull(),
+      );
+      const context = scripted.contexts.at(-1)!;
+      const signal = new AbortController().signal;
+
+      expect([context.syncGroupId, context.subject]).toEqual(['groupA', alice]);
+      await context.connectHub(signal);
+      expect(ports.log.at(-1)!).toEqual({
+        port: a['_config'].port,
+        handshake: {
+          treeKeys: ['aTree'],
+          syncGroupId: 'groupA',
+          subject: alice,
+        },
+        ok: true,
+      });
+      await context.peerReads!.connect(b.nodeId!, signal);
+      expect(ports.log.at(-1)!.handshake).toEqual({
+        treeKeys: ['aTree'],
+        peerRead: true,
+        syncGroupId: 'groupA',
+      });
+    });
+
+    it('hands a peer that names a sync group to the member of that sync group', async () => {
+      const node = createNode({
+        members: [
+          ClientRoute.example({ treeKey: 'aTree' }),
+          groupMember(alice),
+        ],
+      });
+      await node.start();
+
+      await ports.connectPeer(addressOf(node), {
+        treeKey: 'aTree',
+        signal: new AbortController().signal,
+        syncGroupId: 'groupA',
+      });
+
+      const inGroup = node.members.get(
+        Node.memberKey('aTree', 'groupA'),
+      ) as ClientRoute;
+      await vi.waitFor(() => expect(inGroup.peerServer?.peerCount).toBe(1));
+      expect(member(node).peerServer).toBeUndefined();
+    });
+
+    it('refuses a hub connection in its handshake, with the reason', async () => {
+      const logger = new BufferedLogger();
+      const authorizeSubscription = vi.fn(
+        (subject: Json): boolean | PortVerdict | Promise<PortVerdict> => {
+          switch (subject.user) {
+            case 'alice':
+              return true;
+            case 'carol':
+              return Promise.resolve({ allowed: true });
+            case 'bob':
+              return { allowed: false, reason: 'not in groupA' };
+            case 'mallory':
+              throw new Error('directory down');
+            default:
+              return false;
+          }
+        },
+      );
+      const node = createNode({
+        logger,
+        members: [],
+        syncGroups: { authorizeSubscription },
+      });
+      await node.start();
+      await electHub(node, []);
+      const address = addressOf(node);
+      const group = { syncGroupId: 'groupA' };
+
+      for (const [handshake, refusal] of [
+        [{ treeKeys: ['aTree'] }, 'a hub connection must name a sync group'],
+        [
+          { treeKeys: ['aTree'], ...group },
+          'a hub connection must name a subject',
+        ],
+        [
+          { treeKeys: ['aTree', 'bTree'], ...group, subject: alice },
+          'a sync group connection names exactly one route',
+        ],
+        [{ treeKeys: ['aTree'], ...group, subject: bob }, 'not in groupA'],
+        [
+          { treeKeys: ['aTree'], ...group, subject: { user: 'eve' } },
+          'subscription refused',
+        ],
+        [
+          { treeKeys: ['aTree'], ...group, subject: { user: 'mallory' } },
+          'subscription check failed',
+        ],
+      ] as [PortHandshake, string][]) {
+        await expect(ports.connect(address, handshake)).rejects.toThrow(
+          `refused ${address}: ${refusal}`,
+        );
+      }
+      for (const subject of [alice, { user: 'carol' }]) {
+        await expect(
+          ports.connect(address, { treeKeys: ['aTree'], ...group, subject }),
+        ).resolves.toBeDefined();
+      }
+      // Peers are not checked.
+      await expect(
+        ports.connect(address, { treeKeys: ['aTree'], peerRead: true }),
+      ).resolves.toBeDefined();
+      expect(logger.byLevel('error')).toContainEqual(
+        expect.objectContaining({
+          message: 'Checking a subscription failed',
+          data: { syncGroupId: 'groupA' },
+        }),
+      );
+    });
+
+    it('refuses a hub connection that names a sync group while sync groups are off', async () => {
+      const node = createNode({ members: [] });
+      await node.start();
+      await electHub(node, []);
+      const address = addressOf(node);
+
+      await expect(
+        ports.connect(address, {
+          treeKeys: ['aTree'],
+          syncGroupId: 'groupA',
+          subject: alice,
+        }),
+      ).rejects.toThrow(`refused ${address}: sync groups are not enabled`);
+      await expect(
+        ports.connect(address, { treeKeys: ['aTree'] }),
+      ).resolves.toBeDefined();
+      expect(node.hubRoutes!.syncGroupIds).toEqual([]);
+    });
+
+    it('decides again when a connection arrives, and sends a refusal before it disconnects', async () => {
+      const { node, arrive } = await ungatedHub({
+        syncGroups: { authorizeSubscription: allowing(new Set(['alice'])) },
+      });
+
+      const refusedLater = arrive({
+        treeKeys: ['aTree'],
+        syncGroupId: 'groupA',
+        subject: bob,
+      });
+      const noSubject = arrive({ syncGroupId: 'groupA' });
+      const noGroup = arrive({ treeKeys: ['aTree'] });
+
+      // Decided at once, without waiting for anybody.
+      expect(noSubject.serverSide.connected).toBe(false);
+      expect(noSubject.refusals).toEqual([
+        {
+          reason: 'a hub connection must name a subject',
+          syncGroupId: 'groupA',
+        },
+      ]);
+      expect(noGroup.refusals).toEqual([
+        { reason: 'a hub connection must name a sync group', treeKey: 'aTree' },
+      ]);
+      await vi.waitFor(() =>
+        expect(refusedLater.serverSide.connected).toBe(false),
+      );
+      expect(refusedLater.refusals).toEqual([
+        { reason: 'revoked', syncGroupId: 'groupA', treeKey: 'aTree' },
+      ]);
+      expect(node.hubRoutes!.syncGroupIds).toEqual([]);
+    });
+
+    it('refuses a connection that names a sync group on arrival while sync groups are off', async () => {
+      const { arrive } = await ungatedHub({});
+
+      const arrived = arrive({ treeKeys: ['aTree'], syncGroupId: 'groupA' });
+
+      expect(arrived.serverSide.connected).toBe(false);
+      expect(arrived.refusals).toEqual([
+        {
+          reason: 'sync groups are not enabled',
+          syncGroupId: 'groupA',
+          treeKey: 'aTree',
+        },
+      ]);
+    });
+
+    it('keeps an accepted connection until it disconnects', async () => {
+      const { node, arrive } = await ungatedHub({
+        syncGroups: { authorizeSubscription: allowing(new Set(['alice'])) },
+      });
+
+      const accepted = arrive({
+        treeKeys: ['aTree'],
+        syncGroupId: 'groupA',
+        subject: alice,
+      });
+
+      await vi.waitFor(() => expect(node.subscriptionCount).toBe(1));
+      expect(node.hubRoutes!.server('aTree', 'groupA')!.clients.size).toBe(1);
+      expect(accepted.refusals).toEqual([]);
+
+      accepted.serverSide.disconnect();
+      expect(node.subscriptionCount).toBe(0);
+    });
+
+    it('keeps no connection of a sync group the hub fails to add', async () => {
+      const logger = new BufferedLogger();
+      const node = createNode({
+        logger,
+        members: [],
+        syncGroups: { authorizeSubscription: () => true },
+        hub: {
+          createStores: async () => {
+            throw new Error('disk full');
+          },
+        },
+      });
+      await node.start();
+      await electHub(node, []);
+
+      await ports.connect(addressOf(node), {
+        treeKeys: ['aTree'],
+        syncGroupId: 'groupA',
+        subject: alice,
+      });
+
+      await vi.waitFor(() =>
+        expect(logger.byLevel('error')).toContainEqual(
+          expect.objectContaining({ message: 'Adding a route client failed' }),
+        ),
+      );
+      expect(node.subscriptionCount).toBe(0);
+    });
+
+    it('refuses a second member of a route in one sync group, and removes one by its sync group', async () => {
+      expect(() =>
+        createNode({ members: [groupMember(alice), groupMember(bob)] }),
+      ).toThrow('Two members for route aTree in sync group groupA');
+
+      const node = createNode({
+        members: [
+          ClientRoute.example({ treeKey: 'aTree' }),
+          groupMember(alice),
+        ],
+      });
+      expect(await node.removeMember('aTree', 'groupB')).toBe(false);
+      expect(await node.removeMember('aTree', 'groupA')).toBe(true);
+      expect([...node.members.keys()]).toEqual(['aTree']);
+    });
+
+    it('keys a member by its tree key, and one of a sync group by both', () => {
+      expect(Node.memberKey('aTree')).toBe('aTree');
+      expect(Node.memberKey('aTree', 'groupA')).toBe('["groupA","aTree"]');
+    });
+  });
+
+  // ...........................................................................
+  describe('recheckSubscriptions()', () => {
+    const alice = { user: 'alice' };
+    const bob = { user: 'bob' };
+    const groupMember = (subject: Json) =>
+      ClientRoute.example({
+        treeKey: 'aTree',
+        syncGroup: { syncGroupId: 'groupA', subject },
+      });
+
+    it('cuts every subscription that is refused now, and tells its member', async () => {
+      const allowed = new Set(['alice', 'bob']);
+      const otherLogger = new BufferedLogger();
+      const hub = createNode({
+        syncGroups: {
+          authorizeSubscription: (subject) =>
+            allowed.has(subject.user as string) || {
+              allowed: false,
+              reason: 'revoked',
+            },
+        },
+        members: [groupMember(alice)],
+      });
+      const other = createNode({
+        logger: otherLogger,
+        members: [groupMember(bob)],
+      });
+      await hub.start();
+      await other.start();
+      await electHub(hub, [hub, other]);
+      const server = () => hub.hubRoutes!.server('aTree', 'groupA');
+      await vi.waitFor(() => expect(server()?.clients.size).toBe(2));
+      const refused = vi.fn();
+      other.on('sync-group-refused', refused);
+
+      expect(await hub.recheckSubscriptions()).toEqual([]);
+
+      allowed.delete('bob');
+      expect(await hub.recheckSubscriptions()).toEqual([
+        {
+          syncGroupId: 'groupA',
+          treeKey: 'aTree',
+          subject: bob,
+          reason: 'revoked',
+        },
+      ]);
+      expect(server()!.clients.size).toBe(1);
+      expect(hub.subscriptionCount).toBe(1);
+      await vi.waitFor(() =>
+        expect(refused).toHaveBeenCalledWith({
+          reason: 'revoked',
+          syncGroupId: 'groupA',
+          treeKey: 'aTree',
+        }),
+      );
+      expect(otherLogger.byLevel('warn')).toContainEqual(
+        expect.objectContaining({
+          message: 'The hub refused a subscription',
+          data: { reason: 'revoked', syncGroupId: 'groupA', treeKey: 'aTree' },
+        }),
+      );
+    });
+
+    it('skips a subscription that went away while it was checked', async () => {
+      let closing = false;
+      const hub = createNode({
+        syncGroups: {
+          authorizeSubscription: async () => {
+            if (!closing) return true;
+            await hub.closePort();
+            return { allowed: false, reason: 'revoked' };
+          },
+        },
+        members: [groupMember(alice)],
+      });
+      await hub.start();
+      await electHub(hub, [hub]);
+      await vi.waitFor(() => expect(hub.subscriptionCount).toBe(1));
+
+      closing = true;
+      expect(await hub.recheckSubscriptions()).toEqual([]);
+      expect(hub.subscriptionCount).toBe(0);
+    });
+
+    it('checks nothing without sync group mode', async () => {
+      const node = createNode();
+      await node.start();
+
+      expect(await node.recheckSubscriptions()).toEqual([]);
     });
   });
 

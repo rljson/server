@@ -15,7 +15,7 @@ import { io as socketIoClient, Socket as ClientSocket } from 'socket.io-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Client } from '../src/client.ts';
-import { HubRoutes } from '../src/hub-routes.ts';
+import { HubRoutes, HubSocketOptions } from '../src/hub-routes.ts';
 import { BufferedLogger } from '../src/logger.ts';
 import { peerReadEvents } from '../src/peer-reads.ts';
 import { SocketIoBridge } from '../src/socket-io-bridge.ts';
@@ -29,10 +29,12 @@ import { SocketIoBridge } from '../src/socket-io-bridge.ts';
 const connect = async (
   hub: HubRoutes,
   treeKeys: string[] | undefined,
+  options?: HubSocketOptions,
 ): Promise<{ hubSide: DirectionalSocketMock; clientSide: DirectionalSocketMock }> => {
   const [hubSide, clientSide] = createSocketPair();
   hubSide.connect();
-  await hub.addSocket(hubSide, treeKeys);
+  if (options === undefined) await hub.addSocket(hubSide, treeKeys);
+  else await hub.addSocket(hubSide, treeKeys, options);
   return { hubSide, clientSide };
 };
 
@@ -206,6 +208,217 @@ describe('HubRoutes', () => {
       b.clientSide.emit('/bTree', { o: 'b', r: 'ref-b' });
 
       expect([...onA, ...onB]).toEqual(['ref-a', 'ref-b']);
+    });
+  });
+
+  // ...........................................................................
+  describe('sync groups', () => {
+    it('relays a ref only within its sync group, over servers and stores of its own', async () => {
+      const createStores = vi.fn(async () => {
+        const io = new IoMem();
+        await io.init();
+        return { io, bs: new BsMem() };
+      });
+      hub = new HubRoutes({ treeKeys: ['aTree'], createStores });
+      await hub.init();
+      const legacy = await connect(hub, ['aTree']);
+      const a1 = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
+      const a2 = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
+      const b1 = await connect(hub, ['aTree'], { syncGroupId: 'groupB' });
+      const onA2 = received(a2.clientSide, 'aTree');
+      const onB1 = received(b1.clientSide, 'aTree');
+      const onLegacy = received(legacy.clientSide, 'aTree');
+
+      a1.clientSide.emit('/aTree', { o: 'a1', r: 'ref-a' });
+
+      expect([onA2, onB1, onLegacy]).toEqual([['ref-a'], [], []]);
+      expect(createStores.mock.calls).toEqual([
+        ['aTree'],
+        ['aTree', 'groupA'],
+        ['aTree', 'groupB'],
+      ]);
+      expect(hub.syncGroupIds).toEqual(['groupA', 'groupB']);
+      expect([...hub.servers.keys()]).toEqual(['aTree']);
+      const groupA = hub.server('aTree', 'groupA')!;
+      expect([...hub.syncGroupServers('groupA').values()]).toEqual([groupA]);
+      expect(hub.syncGroupServers('unknown').size).toBe(0);
+      expect(hub.server('aTree', 'unknown')).toBeUndefined();
+      expect([
+        hub.server('aTree')!.clients.size,
+        groupA.clients.size,
+        hub.server('aTree', 'groupB')!.clients.size,
+      ]).toEqual([1, 2, 1]);
+      expect([
+        hub.server('aTree')!.syncGroupId,
+        groupA.syncGroupId,
+        hub.server('aTree', 'groupB')!.syncGroupId,
+      ]).toEqual([undefined, 'groupA', 'groupB']);
+      expect(groupA.io).not.toBe(hub.server('aTree', 'groupB')!.io);
+    });
+
+    it('keeps a server per route of a sync group', async () => {
+      hub = HubRoutes.example();
+
+      const a = await hub.ensure('aTree', 'groupA');
+      const b = await hub.ensure('bTree', 'groupA');
+
+      expect([...hub.syncGroupServers('groupA').entries()]).toEqual([
+        ['aTree', a],
+        ['bTree', b],
+      ]);
+      expect(hub.syncGroupIds).toEqual(['groupA']);
+    });
+
+    it('never joins a sync group connection to every route', async () => {
+      hub = HubRoutes.example({ treeKeys: ['aTree', 'bTree'] });
+      await hub.init();
+
+      for (const treeKeys of [undefined, [], ['aTree', 'bTree']]) {
+        await expect(
+          connect(hub, treeKeys, { syncGroupId: 'groupA' }),
+        ).rejects.toThrow(
+          'A connection of sync group groupA names exactly one route',
+        );
+      }
+      expect(hub.legacySockets).toBe(0);
+      expect(hub.syncGroupIds).toEqual([]);
+    });
+
+    it('gives a sync group the server options of its route, with its sync group on top', async () => {
+      const serverOptions = vi.fn(() => ({
+        syncGroupId: 'other',
+        refLogSize: 7,
+      }));
+      hub = HubRoutes.example({ serverOptions });
+
+      const server = await hub.ensure('aTree', 'groupA');
+
+      expect(serverOptions.mock.calls).toEqual([['aTree', 'groupA']]);
+      expect(server.syncGroupId).toBe('groupA');
+    });
+
+    it('creates a sync group server once when several connect to it at the same time', async () => {
+      const createStores = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const io = new IoMem();
+        await io.init();
+        return { io };
+      });
+      hub = new HubRoutes({ createStores });
+
+      await Promise.all([
+        connect(hub, ['aTree'], { syncGroupId: 'groupA' }),
+        connect(hub, ['aTree'], { syncGroupId: 'groupA' }),
+      ]);
+
+      expect(createStores.mock.calls).toEqual([['aTree', 'groupA']]);
+      expect(hub.server('aTree', 'groupA')!.clients.size).toBe(2);
+    });
+
+    it('hands the subject of a connection to its server, in a sync group or not', async () => {
+      hub = HubRoutes.example({ treeKeys: ['aTree', 'bTree'] });
+      await hub.init();
+      const inGroup = await hub.ensure('aTree', 'groupA');
+      const spies = [
+        vi.spyOn(inGroup, 'addSocket'),
+        vi.spyOn(hub.server('aTree')!, 'addSocket'),
+        vi.spyOn(hub.server('bTree')!, 'addSocket'),
+      ];
+      const subject = { user: 'alice' };
+
+      const a = await connect(hub, ['aTree'], {
+        syncGroupId: 'groupA',
+        subject,
+      });
+      const b = await connect(hub, ['aTree'], { subject });
+      const legacy = await connect(hub, undefined, { subject });
+
+      expect(spies.map((spy) => spy.mock.calls)).toEqual([
+        [[a.hubSide, { subject }]],
+        [
+          [b.hubSide, { subject }],
+          [legacy.hubSide, { subject }],
+        ],
+        [[legacy.hubSide, { subject }]],
+      ]);
+    });
+
+    it('logs the sync group of the servers it creates', async () => {
+      const logger = new BufferedLogger();
+      hub = HubRoutes.example({ logger });
+
+      await hub.ensure('aTree', 'groupA');
+
+      expect(logger.byLevel('info')).toContainEqual(
+        expect.objectContaining({
+          source: 'HubRoutes',
+          message: 'Route created',
+          data: { treeKey: 'aTree', blobs: true, syncGroupId: 'groupA' },
+        }),
+      );
+    });
+
+    it('lists the nodes connected to sync groups, and tears their servers down', async () => {
+      hub = HubRoutes.example();
+      const a = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
+      a.clientSide.emit(peerReadEvents.hello, { nodeId: 'node-a' });
+      const server = hub.server('aTree', 'groupA')!;
+
+      expect(hub.connectedNodes).toEqual(['node-a']);
+
+      await hub.tearDown();
+      expect(server.isTornDown).toBe(true);
+      expect(hub.syncGroupIds).toEqual([]);
+    });
+
+    it('does not keep a sync group server that was torn down while being created', async () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      hub = new HubRoutes({
+        createStores: async () => {
+          await gate;
+          const io = new IoMem();
+          await io.init();
+          return { io };
+        },
+      });
+
+      const creating = hub.ensure('aTree', 'groupA');
+      const tearingDown = hub.tearDown();
+      release();
+
+      await expect(creating).rejects.toThrow('torn down');
+      await tearingDown;
+      expect(hub.syncGroupIds).toEqual([]);
+    });
+  });
+
+  // ...........................................................................
+  describe('removeSocket(socket, treeKey, syncGroupId)', () => {
+    it('removes a connection from its server at once', async () => {
+      hub = HubRoutes.example();
+      const inGroup = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
+      const outside = await connect(hub, ['aTree']);
+
+      expect(await hub.removeSocket(inGroup.hubSide, 'aTree', 'groupA')).toBe(
+        true,
+      );
+      expect(await hub.removeSocket(outside.hubSide, 'aTree')).toBe(true);
+
+      expect(hub.server('aTree', 'groupA')!.clients.size).toBe(0);
+      expect(hub.server('aTree')!.clients.size).toBe(0);
+    });
+
+    it('removes nothing it does not serve', async () => {
+      hub = HubRoutes.example();
+      const a = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
+      const [never] = createSocketPair();
+
+      expect(await hub.removeSocket(a.hubSide, 'aTree', 'groupB')).toBe(false);
+      expect(await hub.removeSocket(a.hubSide, 'aTree')).toBe(false);
+      expect(await hub.removeSocket(never, 'aTree', 'groupA')).toBe(false);
+      expect(await hub.removeSocket(a.hubSide, 'aTree', 'groupA')).toBe(true);
+      expect(await hub.removeSocket(a.hubSide, 'aTree', 'groupA')).toBe(false);
     });
   });
 

@@ -5,6 +5,7 @@
 // found in the LICENSE file in the root of this package.
 
 import { createSocketPair } from '@rljson/io';
+import { Json } from '@rljson/json';
 import type {
   CloudHttpClient,
   CloudPeerListResponse,
@@ -19,9 +20,12 @@ import { io as socketIoClient, Socket as ClientSocket } from 'socket.io-client';
 
 import type {
   ConnectRoute,
+  ConnectRouteOptions,
   CreatePortTransport,
+  PortCheck,
   PortHandshake,
   PortTransport,
+  PortVerdict,
 } from '../../src/node.ts';
 import type { SocketLike } from '../../src/socket-bundle.ts';
 import { SocketIoBridge } from '../../src/socket-io-bridge.ts';
@@ -95,6 +99,32 @@ export const freePort = async (): Promise<number> => {
 
 // .............................................................................
 /**
+ * The handshake of a connection opened with the given options.
+ * @param options - What the connecting node says.
+ * @param peerRead - Whether it is a peer.
+ * @returns The handshake, without the fields the options leave out.
+ */
+export const handshakeFor = (
+  { treeKey, syncGroupId, subject }: ConnectRouteOptions,
+  peerRead = false,
+): PortHandshake => ({
+  treeKeys: [treeKey],
+  ...(peerRead ? { peerRead: true } : {}),
+  ...(syncGroupId === undefined ? {} : { syncGroupId }),
+  ...(subject === undefined ? {} : { subject }),
+});
+
+// .............................................................................
+/**
+ * A check's answer as a verdict: a boolean has no reason.
+ * @param answer - What the check answered, awaited.
+ * @returns The verdict.
+ */
+export const verdictOf = (answer: boolean | PortVerdict): PortVerdict =>
+  typeof answer === 'boolean' ? { allowed: answer } : answer;
+
+// .............................................................................
+/**
  * Ports in memory: every node's port is an entry here, and a connection is a
  * socket pair. Fast, and enough for everything but the wire.
  */
@@ -102,7 +132,7 @@ export class InProcessPorts {
   private readonly _ports = new Map<
     number,
     {
-      check?: (handshake: PortHandshake) => boolean;
+      check?: PortCheck;
       handler?: (socket: SocketLike, handshake: PortHandshake) => void;
     }
   >();
@@ -114,7 +144,7 @@ export class InProcessPorts {
   readonly createPortTransport: CreatePortTransport = async (port) => {
     if (this._ports.has(port)) throw new Error(`EADDRINUSE ${port}`);
     const entry: {
-      check?: (handshake: PortHandshake) => boolean;
+      check?: PortCheck;
       handler?: (socket: SocketLike, handshake: PortHandshake) => void;
     } = {};
     this._ports.set(port, entry);
@@ -129,7 +159,8 @@ export class InProcessPorts {
   };
 
   /**
-   * Connects to a port; rejects like a refused or failed connect.
+   * Connects to a port; rejects like a refused or failed connect, with the
+   * reason of a refusal that has one.
    * @param address - `ip:port`.
    * @param handshake - What the connection says about itself.
    * @returns The client side.
@@ -137,10 +168,18 @@ export class InProcessPorts {
   async connect(address: string, handshake: PortHandshake) {
     const port = Number(address.split(':')[1]);
     const entry = this._ports.get(port);
-    const ok = !!entry && (entry.check?.(handshake) ?? true);
+    // Only a promise is awaited: any other answer decides at once.
+    const answer = entry ? (entry.check?.(handshake) ?? true) : false;
+    const verdict = verdictOf(
+      answer instanceof Promise ? await answer : answer,
+    );
+    const ok = !!entry && verdict.allowed;
     this.log.push({ port, handshake, ok });
     if (!entry) throw new Error(`ECONNREFUSED ${address}`);
-    if (!ok) throw new Error(`refused ${address}`);
+    if (!ok) {
+      const reason = verdict.reason === undefined ? '' : `: ${verdict.reason}`;
+      throw new Error(`refused ${address}${reason}`);
+    }
     const [serverSide, clientSide] = createSocketPair();
     serverSide.connect();
     clientSide.connect();
@@ -149,12 +188,12 @@ export class InProcessPorts {
   }
 
   /** Opens a route client's connection. */
-  readonly connectHub: ConnectRoute = (address, { treeKey }) =>
-    this.connect(address, { treeKeys: [treeKey] });
+  readonly connectHub: ConnectRoute = (address, options) =>
+    this.connect(address, handshakeFor(options));
 
   /** Opens a peer connection. */
-  readonly connectPeer: ConnectRoute = (address, { treeKey }) =>
-    this.connect(address, { treeKeys: [treeKey], peerRead: true });
+  readonly connectPeer: ConnectRoute = (address, options) =>
+    this.connect(address, handshakeFor(options, true));
 }
 
 // .............................................................................
@@ -178,7 +217,7 @@ export class SocketIoPorts {
     const ioServer = new SocketIoServer(httpServer, {
       maxHttpBufferSize: 64 * 1024 * 1024,
     });
-    let check: (handshake: PortHandshake) => boolean = () => true;
+    let check: PortCheck = () => true;
     let handler: (socket: SocketLike, handshake: PortHandshake) => void = () =>
       undefined;
     const handshakeOf = (auth: Record<string, unknown>): PortHandshake => ({
@@ -186,10 +225,17 @@ export class SocketIoPorts {
         ? (auth.treeKeys as string[])
         : undefined,
       peerRead: auth.peerRead === true,
+      ...(typeof auth.syncGroupId === 'string'
+        ? { syncGroupId: auth.syncGroupId }
+        : {}),
+      ...(auth.subject !== undefined ? { subject: auth.subject as Json } : {}),
     });
-    ioServer.use((socket, next) => {
-      if (check(handshakeOf(socket.handshake.auth))) next();
-      else next(new Error('Not accepted'));
+    ioServer.use(async (socket, next) => {
+      const verdict = verdictOf(
+        await check(handshakeOf(socket.handshake.auth)),
+      );
+      if (verdict.allowed) next();
+      else next(new Error(verdict.reason ?? 'Not accepted'));
     });
     const served = { rows: 0, blobs: 0 };
     this.hubServed.set(port, served);
@@ -258,12 +304,12 @@ export class SocketIoPorts {
   }
 
   /** Opens a route client's connection. */
-  readonly connectHub: ConnectRoute = (address, { treeKey, signal }) =>
-    this.connect(address, { treeKeys: [treeKey] }, signal);
+  readonly connectHub: ConnectRoute = (address, options) =>
+    this.connect(address, { ...handshakeFor(options) }, options.signal);
 
   /** Opens a peer connection. */
-  readonly connectPeer: ConnectRoute = (address, { treeKey, signal }) =>
-    this.connect(address, { treeKeys: [treeKey], peerRead: true }, signal);
+  readonly connectPeer: ConnectRoute = (address, options) =>
+    this.connect(address, { ...handshakeFor(options, true) }, options.signal);
 
   /** Disconnects every client socket opened here. */
   closeAll(): void {

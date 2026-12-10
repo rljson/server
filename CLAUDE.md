@@ -24,9 +24,10 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
 ## Client requests pass the event model of `@rljson/db`
 
 - **Clients reach the hub's stores only through `server.db`.** Each client
-  gets its own `IoServer` on `server.db.ioFor({ peer: clientId })`. Never
-  serve a client from `_ioMulti` directly: its requests would skip every
-  hook of `server.db.events`.
+  gets its own `IoServer` on `server.db.ioFor({ peer: clientId })`, or
+  `{ peer, subject }` when `addSocket(socket, { subject })` named one —
+  never a `subject` key without one. Never serve a client from `_ioMulti`
+  directly: its requests would skip every hook of `server.db.events`.
 - **`server.db` sits on a live view of `_ioMulti`.** Rebuilding the multis
   needs no re-pointing of the `Db` or the `IoServer`s.
 - **The hub's own reads and writes stay outside the hooks** (`io`,
@@ -70,6 +71,25 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
 - **Real nodes in tests:** `test/node-mesh.spec.ts` runs real `Node`s over real
   Socket.IO (`test/helpers/node-network.ts`: `FakeCloud` decides the hub,
   `SocketIoPorts` counts what each port served route clients).
+
+## Sync groups
+
+- **A sync group gets servers of its own, never a filter inside one.**
+  `HubRoutes` keys servers by sync group and tree key, each with stores from
+  `createStores(treeKey, syncGroupId)`. Never separate sync groups inside one
+  `Server` the way `tenantId` filters the multicast: the gap fill, the heads,
+  the ACK count and the `_db` cascade are shared by every client of a server.
+- **Without the new options nothing changes.** `createStores`,
+  `serverOptions`, `hub.addSocket`, `connectHub` and `connectPeer` are called
+  with exactly the arguments they got before; logs and hook contexts carry
+  `syncGroupId` only on a server of a sync group. The `tenantId` path stays.
+- **The port check answers a boolean outside of sync groups**, a
+  `PortVerdict` (maybe a promise) for them. `_onConnection` awaits only a
+  promise: a legacy connection is decided synchronously, as before.
+- **A refusal carries its reason:** in the transport's connect error, or as
+  `syncGroupEvents.refused` before a disconnect (arrival, recheck).
+- **Not checked, by design for now:** peer reads, the subject itself (the
+  transport verifies it). See README.architecture.md, Sync groups.
 
 <!-- helix:claude_md:start -->
 

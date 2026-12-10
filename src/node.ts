@@ -12,6 +12,7 @@ import type {
   NodeRole,
   RoleChangedEvent,
 } from '@rljson/network';
+import { Json } from '@rljson/json';
 import { Route } from '@rljson/rljson';
 
 import { HubRoutes, HubRoutesOptions } from './hub-routes.ts';
@@ -21,6 +22,7 @@ import {
   RouteMember,
   RouteMemberContext,
   RoutePeerReads,
+  RouteSyncGroup,
 } from './route-member.ts';
 import { normalizeSocketBundle, SocketLike } from './socket-bundle.ts';
 
@@ -34,7 +36,41 @@ export interface PortHandshake {
 
   /** Whether it is a peer, reading this node's local stores. */
   peerRead?: boolean;
+
+  /**
+   * The sync group a hub connection subscribes to. A peer names it to reach
+   * the member of that sync group; peer reads are not checked.
+   */
+  syncGroupId?: string;
+
+  /**
+   * Who a hub connection acts for. The node trusts it as the transport hands
+   * it over: the transport has to verify it, e.g. as a signed token.
+   */
+  subject?: Json;
 }
+
+// #############################################################################
+/**
+ * A decision on a connection or a subscription, with the reason of a refusal.
+ */
+export interface PortVerdict {
+  /** Whether the connection may go on. */
+  allowed: boolean;
+
+  /** Why it may not; passed on to the connecting side. */
+  reason?: string;
+}
+
+// #############################################################################
+/**
+ * The check every connection to a node's port must pass. It answers a
+ * boolean — always, for a connection outside of sync groups on a node
+ * without them — or else a {@link PortVerdict}, possibly as a promise.
+ */
+export type PortCheck = (
+  handshake: PortHandshake,
+) => boolean | PortVerdict | Promise<PortVerdict>;
 
 // #############################################################################
 /**
@@ -45,9 +81,17 @@ export interface PortTransport {
   /**
    * Sets the check every connection must pass before it is accepted. A
    * refused connection gets a connect error, so its client retries.
-   * @param check - True to accept.
+   *
+   * A transport awaits an answer that is a promise and accepts only `true`
+   * or a verdict with `allowed: true`. It passes a verdict's `reason` on in
+   * its connect error, e.g. as the message of the error a Socket.IO
+   * middleware hands to `next`. A transport that only tests the answer for
+   * truth lets verdicts through: the node then decides again when the
+   * connection arrives, sends a refusal on `syncGroupEvents.refused` and
+   * disconnects it.
+   * @param check - The check.
    */
-  accept(check: (handshake: PortHandshake) => boolean): void;
+  accept(check: PortCheck): void;
 
   /**
    * Sets the handler of every accepted connection.
@@ -70,15 +114,107 @@ export type CreatePortTransport = (port: number) => Promise<PortTransport>;
 
 // #############################################################################
 /**
+ * What a node says when it opens a connection to another node's port.
+ */
+export interface ConnectRouteOptions {
+  /** The route's tree key. */
+  treeKey: string;
+
+  /** Aborts when the connection is no longer wanted. */
+  signal: AbortSignal;
+
+  /**
+   * The sync group the connection subscribes to — or, for a peer, the sync
+   * group of the member it reads from. For the handshake as `syncGroupId`;
+   * absent outside of sync groups.
+   */
+  syncGroupId?: string;
+
+  /**
+   * Who a hub connection acts for, for the handshake as `subject`. Only a
+   * hub connection of a sync group carries it; the transport has to make it
+   * trustworthy, e.g. as a signed token.
+   */
+  subject?: Json;
+}
+
+// #############################################################################
+/**
  * Opens a connection to another node's port for one route.
  * @param address - `ip:port`.
- * @param options - The route's tree key, and a signal that aborts when the
- *   connection is no longer wanted.
+ * @param options - The route, its sync group, and a signal that aborts when
+ *   the connection is no longer wanted.
  */
 export type ConnectRoute = (
   address: string,
-  options: { treeKey: string; signal: AbortSignal },
+  options: ConnectRouteOptions,
 ) => Promise<SocketLike>;
+
+// #############################################################################
+/**
+ * The events a node sends on a connection of a sync group.
+ */
+export const syncGroupEvents = {
+  /**
+   * The node refuses the connection's subscription, with a
+   * {@link SyncGroupRefusal}, and disconnects it right after.
+   */
+  refused: 'syncGroup:refused',
+} as const;
+
+// #############################################################################
+/**
+ * Why a node refused or cut a subscription to a sync group.
+ */
+export interface SyncGroupRefusal {
+  /** Why. */
+  reason: string;
+
+  /** The sync group, if the connection named one. */
+  syncGroupId?: string;
+
+  /** The route, if the connection named exactly one. */
+  treeKey?: string;
+}
+
+// #############################################################################
+/**
+ * A subscription {@link Node.recheckSubscriptions} cut.
+ */
+export interface SyncGroupCut {
+  /** The sync group. */
+  syncGroupId: string;
+
+  /** The route. */
+  treeKey: string;
+
+  /** Who the connection acted for. */
+  subject: Json;
+
+  /** Why it was cut. */
+  reason: string;
+}
+
+// #############################################################################
+/**
+ * Sync group mode of a node's hub service: every hub connection names a sync
+ * group and a subject, and reaches only that sync group's servers.
+ */
+export interface SyncGroupsConfig {
+  /**
+   * Decides whether a subject may subscribe to a sync group. Asked when a
+   * connection is checked — at its handshake and again when it arrives — and
+   * on every {@link Node.recheckSubscriptions}: keep it cheap and free of side
+   * effects. A refusal without a reason is sent as `subscription refused`; a
+   * check that throws refuses with `subscription check failed`.
+   * @param subject - Who the connection acts for, as its handshake says.
+   * @param syncGroupId - The sync group it subscribes to.
+   */
+  authorizeSubscription: (
+    subject: Json,
+    syncGroupId: string,
+  ) => boolean | PortVerdict | Promise<boolean | PortVerdict>;
+}
 
 // #############################################################################
 /**
@@ -129,6 +265,14 @@ export interface NodeConfig {
 
   /** Logger of the node, its hub and its members. */
   logger?: ServerLogger;
+
+  /**
+   * Sync group mode of the hub service. With it, a hub connection without a
+   * sync group or a subject is refused, and every other one only once
+   * `authorizeSubscription` allows it. Without it, a hub connection that
+   * names a sync group is refused. Peers are not checked either way.
+   */
+  syncGroups?: SyncGroupsConfig;
 
   /**
    * The hub service every node runs: the routes it starts with, their
@@ -198,6 +342,9 @@ export interface NodeEvents {
 
   /** The node stopped. */
   stopped: () => void;
+
+  /** The hub refused or cut a sync group subscription of a member. */
+  'sync-group-refused': (refusal: SyncGroupRefusal) => void;
 }
 
 /** Names of the events of a {@link Node}. */
@@ -250,6 +397,8 @@ export class Node {
   /** The hub each member was last started on, until it is stopped. */
   private readonly _startedOn = new Map<string, string>();
   private readonly _listeners = new Map<string, Set<NodeListener>>();
+  /** The live hub connections of sync groups, see {@link recheckSubscriptions}. */
+  private readonly _subscriptions = new Set<Subscription>();
 
   // ...........................................................................
   /**
@@ -262,12 +411,7 @@ export class Node {
     private readonly _deps: NodeDeps,
   ) {
     this._logger = _config.logger ?? noopLogger;
-    for (const member of _config.members ?? []) {
-      if (this._members.has(member.treeKey)) {
-        throw new Error(`Two members for route ${member.treeKey}`);
-      }
-      this._members.set(member.treeKey, member);
-    }
+    for (const member of _config.members ?? []) this._keepMember(member);
     const network = _config.network ?? {};
     const networkConfig: NetworkConfig = {
       // Anything else the app puts there travels on to the network manager.
@@ -410,9 +554,17 @@ export class Node {
     return this._hubAddress;
   }
 
-  /** The members, by tree key. */
+  /**
+   * The members, by tree key — a member of a sync group by
+   * {@link Node.memberKey}.
+   */
   get members(): ReadonlyMap<string, RouteMember> {
     return this._members;
+  }
+
+  /** How many hub connections of sync groups this node serves right now. */
+  get subscriptionCount(): number {
+    return this._subscriptions.size;
   }
 
   /** Whether the node runs. */
@@ -456,16 +608,13 @@ export class Node {
    * @param member - The member.
    */
   async addMember(member: RouteMember): Promise<void> {
-    if (this._members.has(member.treeKey)) {
-      throw new Error(`Two members for route ${member.treeKey}`);
-    }
-    this._members.set(member.treeKey, member);
+    this._keepMember(member);
     await this._serializeMove(async () => {
       const hubAddress = this._hubAddress;
       if (!this._running || hubAddress === undefined) return;
       // A move queued before this one has started it already: a second start
       // would only stop it and start it again.
-      if (this._startedOn.get(member.treeKey) !== hubAddress) {
+      if (this._startedOn.get(Node._keyOf(member)) !== hubAddress) {
         await this._startMember(member, hubAddress);
       }
       this._followIfMoved(hubAddress);
@@ -475,16 +624,18 @@ export class Node {
   /**
    * Leaves a route: its member stops and is closed.
    * @param treeKey - The route's tree key.
+   * @param syncGroupId - The member's sync group, for a member of one.
    * @returns Whether the node had a member for it.
    */
-  async removeMember(treeKey: string): Promise<boolean> {
-    const member = this._members.get(treeKey);
+  async removeMember(treeKey: string, syncGroupId?: string): Promise<boolean> {
+    const key = Node.memberKey(treeKey, syncGroupId);
+    const member = this._members.get(key);
     if (!member) return false;
-    this._members.delete(treeKey);
-    this._failing.delete(treeKey);
-    this._startedOn.delete(treeKey);
-    clearTimeout(this._retryTimers.get(treeKey));
-    this._retryTimers.delete(treeKey);
+    this._members.delete(key);
+    this._failing.delete(key);
+    this._startedOn.delete(key);
+    clearTimeout(this._retryTimers.get(key));
+    this._retryTimers.delete(key);
     await this._serializeMove(async () => {
       try {
         await member.close();
@@ -493,6 +644,55 @@ export class Node {
       }
     });
     return true;
+  }
+
+  // ...........................................................................
+  // Sync groups
+  // ...........................................................................
+
+  /**
+   * Asks `authorizeSubscription` again for every live hub connection of a
+   * sync group, and cuts each one it refuses now: the connection leaves its
+   * server, is sent the refusal on `syncGroupEvents.refused` and is
+   * disconnected. Without sync group mode there is nothing to check.
+   * @returns The subscriptions it cut.
+   */
+  async recheckSubscriptions(): Promise<SyncGroupCut[]> {
+    const syncGroups = this._config.syncGroups;
+    if (!syncGroups) return [];
+    const cuts: SyncGroupCut[] = [];
+    for (const subscription of [...this._subscriptions]) {
+      const { socket, treeKey, syncGroupId, subject } = subscription;
+      const verdict = await this._authorize(syncGroups, subject, syncGroupId);
+      // Gone meanwhile: it disconnected, or the port closed.
+      if (verdict.allowed || !this._subscriptions.delete(subscription)) {
+        continue;
+      }
+      const reason = verdict.reason as string;
+      this._logger.info('Node', 'Subscription cut', {
+        syncGroupId,
+        treeKey,
+        reason,
+      });
+      await (this._hub as HubRoutes).removeSocket(socket, treeKey, syncGroupId);
+      Node._refuse(socket, { reason, syncGroupId, treeKey });
+      cuts.push({ syncGroupId, treeKey, subject, reason });
+    }
+    return cuts;
+  }
+
+  // ...........................................................................
+  /**
+   * The key of a member in {@link members}: its tree key, or — for a member of
+   * a sync group — sync group and tree key together.
+   * @param treeKey - The member's route.
+   * @param syncGroupId - The member's sync group, if any.
+   * @returns The key.
+   */
+  static memberKey(treeKey: string, syncGroupId?: string): string {
+    return syncGroupId === undefined
+      ? treeKey
+      : JSON.stringify([syncGroupId, treeKey]);
   }
 
   // ...........................................................................
@@ -542,7 +742,7 @@ export class Node {
     }
     this._hub = hub;
     this._transport = transport;
-    transport.accept((handshake) => this._accepts(handshake));
+    transport.accept((handshake) => this._check(handshake));
     transport.onConnection((socket, handshake) => {
       void this._onConnection(socket, handshake);
     });
@@ -554,6 +754,7 @@ export class Node {
     const transport = this._transport;
     if (!transport) return;
     this._transport = undefined;
+    this._subscriptions.clear();
     await transport.close();
     await (this._hub as HubRoutes).tearDown();
   }
@@ -561,12 +762,83 @@ export class Node {
   // ...........................................................................
   /**
    * Whether the port accepts a connection: peers always, route clients only
-   * while this node is hub.
+   * while this node is hub — and, where sync groups are concerned, only as
+   * {@link _syncGroupVerdict} decides.
    * @param handshake - What the connection says about itself.
-   * @returns True to accept.
+   * @returns True to accept, or the verdict on a sync group connection.
    */
-  private _accepts(handshake: PortHandshake): boolean {
-    return handshake.peerRead === true || this.role === 'hub';
+  private _check(
+    handshake: PortHandshake,
+  ): boolean | PortVerdict | Promise<PortVerdict> {
+    if (handshake.peerRead === true) return true;
+    if (this.role !== 'hub') return false;
+    return this._syncGroupVerdict(handshake);
+  }
+
+  // ...........................................................................
+  /**
+   * Decides on a hub connection as far as sync groups are concerned.
+   * @param handshake - What the connection says about itself.
+   * @returns True for a connection outside of sync groups on a node without
+   *   them, else the verdict.
+   */
+  private _syncGroupVerdict(
+    handshake: PortHandshake,
+  ): true | PortVerdict | Promise<PortVerdict> {
+    const { syncGroupId, subject, treeKeys } = handshake;
+    const syncGroups = this._config.syncGroups;
+    const refused = (reason: string): PortVerdict => ({
+      allowed: false,
+      reason,
+    });
+    if (!syncGroups) {
+      return syncGroupId === undefined
+        ? true
+        : refused('sync groups are not enabled');
+    }
+    if (syncGroupId === undefined) {
+      return refused('a hub connection must name a sync group');
+    }
+    if (subject === undefined) {
+      return refused('a hub connection must name a subject');
+    }
+    if (treeKeys?.length !== 1) {
+      return refused('a sync group connection names exactly one route');
+    }
+    return this._authorize(syncGroups, subject, syncGroupId);
+  }
+
+  // ...........................................................................
+  /**
+   * Asks the app whether a subject may subscribe to a sync group.
+   * @param syncGroups - Sync group mode.
+   * @param subject - Who the connection acts for.
+   * @param syncGroupId - The sync group.
+   * @returns The verdict; a refusal always with a reason.
+   */
+  private async _authorize(
+    syncGroups: SyncGroupsConfig,
+    subject: Json,
+    syncGroupId: string,
+  ): Promise<PortVerdict> {
+    try {
+      const answer = await syncGroups.authorizeSubscription(
+        subject,
+        syncGroupId,
+      );
+      const verdict =
+        typeof answer === 'boolean' ? { allowed: answer } : answer;
+      if (verdict.allowed) return { allowed: true };
+      return {
+        allowed: false,
+        reason: verdict.reason ?? 'subscription refused',
+      };
+    } catch (error) {
+      this._logger.error('Node', 'Checking a subscription failed', error, {
+        syncGroupId,
+      });
+      return { allowed: false, reason: 'subscription check failed' };
+    }
   }
 
   // ...........................................................................
@@ -580,7 +852,9 @@ export class Node {
     handshake: PortHandshake,
   ): Promise<void> {
     if (handshake.peerRead) {
-      const member = this._members.get(handshake.treeKeys?.[0] ?? '');
+      const member = this._members.get(
+        Node.memberKey(handshake.treeKeys?.[0] ?? '', handshake.syncGroupId),
+      );
       if (!member) {
         Node._disconnect(socket);
         return;
@@ -596,19 +870,75 @@ export class Node {
       return;
     }
 
-    // A transport that cannot refuse in its handshake still has this.
-    if (!this._accepts(handshake)) {
+    // A transport that cannot refuse in its handshake still has this. Only a
+    // sync group connection waits for its verdict: any other is decided at
+    // once, as before sync groups existed.
+    const check = this._check(handshake);
+    const decided = check instanceof Promise ? await check : check;
+    const verdict =
+      typeof decided === 'boolean' ? { allowed: decided } : decided;
+    if (!verdict.allowed) {
+      if (verdict.reason === undefined) Node._disconnect(socket);
+      else {
+        Node._refuse(socket, {
+          reason: verdict.reason,
+          ...Node._namedIn(handshake),
+        });
+      }
+      return;
+    }
+
+    const { syncGroupId, subject, treeKeys } = handshake;
+    try {
+      const hub = this._hub as HubRoutes;
+      if (syncGroupId === undefined) await hub.addSocket(socket, treeKeys);
+      else await hub.addSocket(socket, treeKeys, { syncGroupId, subject });
+    } catch (error) {
+      this._logger.error('Node', 'Adding a route client failed', error, {
+        treeKeys,
+      });
       Node._disconnect(socket);
       return;
     }
-    try {
-      await (this._hub as HubRoutes).addSocket(socket, handshake.treeKeys);
-    } catch (error) {
-      this._logger.error('Node', 'Adding a route client failed', error, {
-        treeKeys: handshake.treeKeys,
+    if (syncGroupId !== undefined) {
+      this._keepSubscription({
+        socket,
+        treeKey: (treeKeys as string[])[0],
+        syncGroupId,
+        subject: subject as Json,
       });
-      Node._disconnect(socket);
     }
+  }
+
+  // ...........................................................................
+  /**
+   * Keeps a sync group connection for {@link recheckSubscriptions} until it
+   * disconnects.
+   * @param subscription - The connection, what it subscribed to, for whom.
+   */
+  private _keepSubscription(subscription: Subscription): void {
+    this._subscriptions.add(subscription);
+    normalizeSocketBundle(subscription.socket).ioUp.on('disconnect', () => {
+      this._subscriptions.delete(subscription);
+    });
+  }
+
+  // ...........................................................................
+  /**
+   * Adds a member to {@link members}, refusing a second one of its route and
+   * sync group.
+   * @param member - The member.
+   */
+  private _keepMember(member: RouteMember): void {
+    const key = Node._keyOf(member);
+    if (this._members.has(key)) {
+      const syncGroupId = member.syncGroup?.syncGroupId;
+      throw new Error(
+        `Two members for route ${member.treeKey}` +
+          (syncGroupId === undefined ? '' : ` in sync group ${syncGroupId}`),
+      );
+    }
+    this._members.set(key, member);
   }
 
   // ...........................................................................
@@ -808,19 +1138,20 @@ export class Node {
     member: RouteMember,
     hubAddress: string,
   ): Promise<boolean> {
-    this._startedOn.set(member.treeKey, hubAddress);
+    const key = Node._keyOf(member);
+    this._startedOn.set(key, hubAddress);
     try {
-      await member.start(this._memberContext(member.treeKey, hubAddress));
-      this._failing.delete(member.treeKey);
+      await member.start(this._memberContext(member, hubAddress));
+      this._failing.delete(key);
       return true;
     } catch (error) {
-      this._failing.add(member.treeKey);
+      this._failing.add(key);
       this._logger.error('Node', 'Member start failed', error, {
         treeKey: member.treeKey,
         hubAddress,
       });
       const timer = setTimeout(() => {
-        this._retryTimers.delete(member.treeKey);
+        this._retryTimers.delete(key);
         if (!this._running || this._hubAddress !== hubAddress) return;
         void this._serializeMove(async () => {
           if (!this._running || this._hubAddress !== hubAddress) return;
@@ -833,7 +1164,7 @@ export class Node {
           }
         });
       }, this._config.retryMs ?? 3000);
-      this._retryTimers.set(member.treeKey, timer);
+      this._retryTimers.set(key, timer);
       return false;
     }
   }
@@ -844,7 +1175,7 @@ export class Node {
    * @param member - The member.
    */
   private async _stopMember(member: RouteMember): Promise<void> {
-    this._startedOn.delete(member.treeKey);
+    this._startedOn.delete(Node._keyOf(member));
     try {
       await member.stop();
     } catch (error) {
@@ -857,37 +1188,83 @@ export class Node {
   // ...........................................................................
   /**
    * What a member gets to start with.
-   * @param treeKey - The member's route.
+   * @param member - The member.
    * @param hubAddress - The hub.
    * @returns The context.
    */
   private _memberContext(
-    treeKey: string,
+    member: RouteMember,
     hubAddress: string,
   ): RouteMemberContext {
+    const { treeKey, syncGroup } = member;
     return {
       treeKey,
       route: Route.fromFlat(`/${treeKey}`),
       nodeId: this._nodeId as string,
       hubAddress,
+      ...(syncGroup
+        ? { syncGroupId: syncGroup.syncGroupId, subject: syncGroup.subject }
+        : {}),
       connectHub: (signal) =>
-        this._deps.connectHub
-          ? this._deps.connectHub(hubAddress, { treeKey, signal })
-          : Promise.reject(
-              new Error('This node opens no hub connections (connectHub)'),
-            ),
-      ...this._peerReads(treeKey),
+        this._connectHub(hubAddress, treeKey, syncGroup, signal),
+      ...this._peerReads(treeKey, syncGroup?.syncGroupId),
       logger: this._logger,
     };
   }
 
   // ...........................................................................
   /**
+   * Opens a member's connection to the hub. One of a sync group names it and
+   * its subject in the handshake, and reports a refusal the hub sends later.
+   * @param hubAddress - The hub.
+   * @param treeKey - The member's route.
+   * @param syncGroup - The member's sync group, if any.
+   * @param signal - Aborts the attempt.
+   * @returns The connection.
+   */
+  private async _connectHub(
+    hubAddress: string,
+    treeKey: string,
+    syncGroup: RouteSyncGroup | undefined,
+    signal: AbortSignal,
+  ): Promise<SocketLike> {
+    const connectHub = this._deps.connectHub;
+    if (!connectHub) {
+      throw new Error('This node opens no hub connections (connectHub)');
+    }
+    if (!syncGroup) return connectHub(hubAddress, { treeKey, signal });
+
+    const { syncGroupId, subject } = syncGroup;
+    const socket = await connectHub(hubAddress, {
+      treeKey,
+      signal,
+      syncGroupId,
+      subject,
+    });
+    normalizeSocketBundle(socket).ioDown.on(
+      syncGroupEvents.refused,
+      (refusal: SyncGroupRefusal) => {
+        this._logger.warn('Node', 'The hub refused a subscription', {
+          ...refusal,
+        });
+        this._emit('sync-group-refused', refusal);
+      },
+    );
+    return socket;
+  }
+
+  // ...........................................................................
+  /**
    * Peer reads of a member's route, while they are on.
    * @param treeKey - The route.
+   * @param syncGroupId - The member's sync group: a peer serves the member of
+   *   the same one.
    * @returns The member's peer reads, or nothing.
    */
-  private _peerReads(treeKey: string): { peerReads?: RoutePeerReads } {
+  private _peerReads(
+    treeKey: string,
+    syncGroupId?: string,
+  ): { peerReads?: RoutePeerReads } {
     const bounds = this._config.peerReads;
     const connectPeer = this._deps.connectPeer;
     if (!bounds || !connectPeer) return {};
@@ -913,7 +1290,12 @@ export class Node {
         connect: async (nodeId, signal) => {
           const address = resolve(nodeId);
           if (address === undefined) return undefined;
-          return connectPeer(address, { treeKey, signal });
+          return connectPeer(
+            address,
+            syncGroupId === undefined
+              ? { treeKey, signal }
+              : { treeKey, signal, syncGroupId },
+          );
         },
       },
     };
@@ -1022,4 +1404,57 @@ export class Node {
       s.disconnect();
     }
   }
+
+  // ...........................................................................
+  /**
+   * Sends a connection the refusal of its subscription, then disconnects it.
+   * @param socket - The connection.
+   * @param refusal - Why.
+   */
+  private static _refuse(socket: SocketLike, refusal: SyncGroupRefusal): void {
+    normalizeSocketBundle(socket).ioDown.emit(syncGroupEvents.refused, refusal);
+    Node._disconnect(socket);
+  }
+
+  // ...........................................................................
+  /**
+   * The sync group and route a handshake names, for a refusal.
+   * @param handshake - The handshake.
+   * @returns What it names of both.
+   */
+  private static _namedIn(
+    handshake: PortHandshake,
+  ): Pick<SyncGroupRefusal, 'syncGroupId' | 'treeKey'> {
+    const { syncGroupId, treeKeys } = handshake;
+    return {
+      ...(syncGroupId === undefined ? {} : { syncGroupId }),
+      ...(treeKeys?.length === 1 ? { treeKey: treeKeys[0] } : {}),
+    };
+  }
+
+  // ...........................................................................
+  /**
+   * A member's key in {@link members}.
+   * @param member - The member.
+   * @returns See {@link memberKey}.
+   */
+  private static _keyOf(member: RouteMember): string {
+    return Node.memberKey(member.treeKey, member.syncGroup?.syncGroupId);
+  }
+}
+
+// .............................................................................
+/** A live hub connection of a sync group. */
+interface Subscription {
+  /** The connection. */
+  readonly socket: SocketLike;
+
+  /** Its route. */
+  readonly treeKey: string;
+
+  /** Its sync group. */
+  readonly syncGroupId: string;
+
+  /** Who it acts for. */
+  readonly subject: Json;
 }

@@ -17,9 +17,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '../src/client.ts';
 import { createChannelPair } from '../src/channel-socket.ts';
 import { HubRoutesOptions } from '../src/hub-routes.ts';
-import { Node } from '../src/node.ts';
+import { Node, NodeConfig, syncGroupEvents } from '../src/node.ts';
 import { ClientRoute, LocalStores } from '../src/route-member.ts';
 import { SocketLike } from '../src/socket-bundle.ts';
+import { SocketIoBridge } from '../src/socket-io-bridge.ts';
 import { serveWorkerRoute, WorkerRoute } from '../src/worker-route.ts';
 
 import { FakeCloud, freePort, SocketIoPorts } from './helpers/node-network.ts';
@@ -77,7 +78,11 @@ describe('Nodes over real Socket.IO', () => {
   });
 
   /** Starts a node with one route member over in-memory local stores. */
-  const startNode = async (member = clientMember(), peerReads = true) => {
+  const startNode = async (
+    member = clientMember(),
+    peerReads = true,
+    config: Partial<NodeConfig> = {},
+  ) => {
     const port = await freePort();
     const node = new Node(
       {
@@ -94,6 +99,7 @@ describe('Nodes over real Socket.IO', () => {
         retryMs: 100,
         driftCheckMs: 0,
         hubSelfCheckMs: 0,
+        ...config,
       },
       {
         createPortTransport: ports.createPortTransport,
@@ -282,6 +288,53 @@ describe('Nodes over real Socket.IO', () => {
     await expect(
       ports.connectPeer(`127.0.0.1:${portOf(other)}`, { treeKey, signal }),
     ).resolves.toBeDefined();
+  });
+
+  // ...........................................................................
+  it('refuses a sync group subscription with its reason, and cuts one later', async () => {
+    const allowed = new Set(['alice']);
+    const hub = await startNode(undefined, false, {
+      members: [],
+      syncGroups: {
+        authorizeSubscription: (subject) =>
+          allowed.has(subject.user as string) || {
+            allowed: false,
+            reason: 'not a member of groupA',
+          },
+      },
+    });
+    cloud.assignedHub = hub.nodeId!;
+    await vi.waitFor(() => expect(hub.role).toBe('hub'), { timeout: 5000 });
+    const address = `127.0.0.1:${portOf(hub)}`;
+    const group = {
+      treeKey,
+      signal: new AbortController().signal,
+      syncGroupId: 'groupA',
+    };
+
+    // In the handshake: the reason is the connect error's message.
+    await expect(
+      ports.connectHub(address, { ...group, subject: { user: 'bob' } }),
+    ).rejects.toThrow('not a member of groupA');
+
+    const socket = (await ports.connectHub(address, {
+      ...group,
+      subject: { user: 'alice' },
+    })) as SocketIoBridge;
+    const refusals: unknown[] = [];
+    socket.on(syncGroupEvents.refused, (r: unknown) => refusals.push(r));
+    await vi.waitFor(() => expect(hub.subscriptionCount).toBe(1));
+
+    // Later: the reason arrives as an event before the disconnect.
+    allowed.delete('alice');
+    await hub.recheckSubscriptions();
+
+    await vi.waitFor(() =>
+      expect(refusals).toEqual([
+        { reason: 'not a member of groupA', syncGroupId: 'groupA', treeKey },
+      ]),
+    );
+    expect(hub.hubRoutes!.server(treeKey, 'groupA')!.clients.size).toBe(0);
   });
 
   // ...........................................................................

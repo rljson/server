@@ -127,6 +127,66 @@ With a single multiplexed socket (`ioUp === ioDown`) this is transparent. When t
    gives the route's `Server` (its own stores, peer-store attachment) to a
    bridge.
 
+#### Sync groups
+
+A sync group is a set of clients that share a route's data with each other
+and with nobody else.
+
+```text
+port check (PortTransport.accept)
+  peer                         → true (not checked)
+  not hub                      → false
+  no syncGroups configured     → true, or { allowed: false, 'sync groups are not enabled' }
+  syncGroups configured        → no group / no subject / not one route → refused
+                                 else authorizeSubscription(subject, syncGroupId)
+                │ allowed
+                ▼
+HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
+  └─ server (syncGroupId, treeKey) ── stores of its own, ServerOptions.syncGroupId
+       └─ IoServer on server.db.ioFor({ peer, subject })
+```
+
+1. **One server per sync group and route, never a filter inside a server.**
+   `tenantId` filters the multicast inside one `Server`, but the server's
+   other state is shared across its clients: the gap fill replays the whole
+   ref log, the heads behind bootstrap, heartbeat and beacon are one map, the
+   ACK counts every client, and a read cascades through every client's
+   `IoPeer` in `_ioMulti`. A sync group therefore gets a `Server` of its own
+   for each route (`HubRoutes`, keyed by sync group and tree key), with
+   stores from `createStores(treeKey, syncGroupId)`. The legacy map and the
+   `tenantId` path stay as they were.
+2. **The verdict travels with the refusal.** The port check answers a
+   boolean as before for everything outside of sync groups — a transport that
+   only tests truth keeps working — and a `PortVerdict { allowed, reason? }`,
+   possibly a promise, for sync group connections. A transport that awaits it
+   refuses in the handshake with the reason in its connect error. The node
+   decides again when a connection arrives, because a transport may have let
+   a verdict through as truthy; a refusal there, and every cut of
+   `recheckSubscriptions()`, sends `syncGroupEvents.refused` with the reason
+   before the disconnect.
+3. **Members subscribe one connection per sync group.** `RouteMember.syncGroup`
+   carries `{ syncGroupId, subject }` into the member context and the
+   `connectHub` options; the node keys members by `Node.memberKey(treeKey,
+   syncGroupId)`, so one node can take part in a route in several sync
+   groups. A member's peer reads name its sync group, so a peer reaches the
+   member of the same sync group.
+4. **Recheck.** The node keeps every live sync group connection with its
+   subject; `recheckSubscriptions()` asks `authorizeSubscription` again,
+   removes each refused connection from its server
+   (`HubRoutes.removeSocket`), sends the refusal and disconnects it.
+
+**Open (not in this package yet):**
+
+- Peer reads are not checked: `PeerReadServer` serves every peer that names a
+  route, in sync group mode as well.
+- The subject is not verified: the node trusts what the handshake carries.
+  The transport has to verify it, e.g. as a signed token.
+- One connection subscribes to one sync group; bundling several sync groups
+  into one connection is not supported.
+- Connections are not measured per sync group or subject.
+- The servers of a sync group live until the hub service is torn down; a
+  sync group without connections is not released.
+
 `ChannelSocket` is an `@rljson/io` `Socket` over a message channel — a child
 process, `process` in the child, a worker port. Events with a callback are
 acknowledged, `Uint8Array`s arrive as Buffers (spawn with
@@ -232,7 +292,7 @@ The `Server` class acts as a central coordination point that:
 - `tearDown()` stops the eviction timer, removes all listeners/disconnect handlers, clears clients, closes IoMulti, and resets all internal state.
 - Multicast uses `__origin` markers plus a **two-generation ref set** (`_multicastedRefsCurrent` / `_multicastedRefsPrevious`) to avoid echo loops and duplicate ref forwarding. Refs are evicted on a configurable interval (`refEvictionIntervalMs`, default 60 s) to prevent unbounded memory growth.
 - Pending sockets are refreshed together so multiple joins trigger a single multi rebuild.
-- Clients are served through `server.db`, a `Db` of `@rljson/db` over a live view of the current `IoMulti`. Each client gets its own `IoServer` on `db.ioFor({ peer: clientId })`, so the hooks of `server.db.events` (`ServerOptions.events`) see every read and write of a client and know which client it is. The view follows every multi rebuild, so the `Db` and the `IoServer`s are never re-pointed. The hub's own reads and writes (`server.io`, `server.ownIo`) bypass the hooks.
+- Clients are served through `server.db`, a `Db` of `@rljson/db` over a live view of the current `IoMulti`. Each client gets its own `IoServer` on `db.ioFor({ peer: clientId })` — `{ peer, subject }` for a client added with a subject (`addSocket(socket, { subject })`) — so the hooks of `server.db.events` (`ServerOptions.events`) see every read and write of a client and know which client it is. The view follows every multi rebuild, so the `Db` and the `IoServer`s are never re-pointed. The hub's own reads and writes (`server.io`, `server.ownIo`) bypass the hooks.
 - All lifecycle events, errors, and traffic are logged via the injected `ServerLogger` (defaults to `NoopLogger`).
 - Traffic logging captures inbound refs from clients and outbound multicasts with `from`/`to` client IDs.
 - Disconnected sockets are auto-detected: a `'disconnect'` listener triggers `removeSocket()`, cleaning up dead peers and rebuilding multis.
@@ -1619,7 +1679,9 @@ The `Client` class accepts `syncConfig`, `clientIdentity`, `peerInitTimeoutMs`, 
 - **Change detection**: Notify on data changes
 - **Batch operations**: Optimize bulk transfers
 - **Compression**: Reduce network payload size
-- **Authentication hooks**: Verify client identity in `addSocket()`
+- **Authentication hooks**: Verify client identity in `addSocket()` — sync
+  group mode decides who may subscribe, but trusts the subject the transport
+  hands over (see [Sync groups](#sync-groups))
 - **Connection health introspection**: Query connected client state, connection time, etc.
 - **Backpressure / rate limiting**: Protect against misbehaving clients flooding multicast
 - **Metrics / counters**: Numeric counters (connected clients, refs/sec) for monitoring dashboards
