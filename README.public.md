@@ -405,6 +405,7 @@ const server = new Server(route, io, bs, {
 | `headOf`                | undefined  | Names the head a ref belongs to, for a route that carries several independent histories; the server holds and repeats the latest ref of every head. See [Several heads on one route](#several-heads-on-one-route). |
 | `stamp`                 | undefined  | `{ domain, hub, stateFile?, minEpoch? }`. Stamps every ref this server relays with a `RefStamp`, so the fleet shares one order that no clock decides. See [Stamps](#stamps-one-order-for-the-fleet-from-no-clock). |
 | `events`                | new `DbEvents` | The event model of `server.db`. Its hooks see every read and write a client makes on the hub's stores. See [Hooks on client reads and writes](#hooks-on-client-reads-and-writes). |
+| `syncGroupId`           | undefined  | The sync group this server serves. It is added to the context of `onRefArrived` and to the traffic logs. See [Sync groups](#sync-groups). |
 
 ### Hooks on client reads and writes
 
@@ -424,6 +425,9 @@ events.beforeRead((event) => ({
 const server = new Server(route, io, bs, { events });
 ```
 
+- A client added with a subject — `server.addSocket(socket, { subject })` —
+  is served with the context `{ peer, subject }`: the hooks learn who the
+  client acts for. Without one the context stays `{ peer }`.
 - A refused request reaches the client as an error; a filter removes rows
   from what the client reads or writes.
 - Hooks can also be added later: `server.db.events.beforeRead(…)`.
@@ -805,7 +809,8 @@ const server = new Server(route, io, bs, {
 ```
 
 - Invoked (awaited) for every new ref BEFORE the multicast fan-out.
-- Receives `{ tenantId?: string, route: string, ref: string, sourceNodeId: string }`.
+- Receives `{ tenantId?: string, syncGroupId?: string, route: string, ref: string, sourceNodeId: string }`.
+  - `syncGroupId` is `ServerOptions.syncGroupId`; absent on a server that serves no sync group.
   - `tenantId` is the value pinned on `socket.data.tenantId` on the sender's socket by an external auth middleware (e.g. a Socket.IO namespace middleware). `undefined` if none was set.
   - `sourceNodeId` is the server-internal client id of the sender socket.
 - **If the hook throws, the ref is dropped** — it is neither archived nor forwarded. This is intentional: archival failure must not silently lose data downstream.
@@ -973,13 +978,15 @@ A member is a `RouteMember`: `start(context)`, `stop()`, `servePeer(socket)`,
 | `node.topology`        | The network topology right now                              |
 | `node.hubRoutes`       | The hub service: every route's `Server` (`servers`, `server(treeKey)`) |
 | `node.hubAddress`      | The hub the members connect to (`ip:port`)                  |
-| `node.members`         | The members by tree key                                     |
+| `node.members`         | The members by tree key; a member of a sync group by `Node.memberKey(treeKey, syncGroupId)` |
 | `node.closePort()`     | Drop off the network like a crash: port and hub service close |
 | `node.openPort()`      | Open them again                                             |
 | `node.addMember(m)`    | Take part in a route from now on; starts on the current hub |
-| `node.removeMember(k)` | Leave a route: its member stops and is closed               |
+| `node.removeMember(k, g?)` | Leave a route — of sync group `g`, if given: its member stops and is closed |
+| `node.recheckSubscriptions()` | Sync group mode: ask `authorizeSubscription` again for every connection, those still being set up included, and cut the refused ones; returns the cuts |
+| `node.subscriptionCount` | Hub connections of sync groups, those still being set up included |
 | `node.networkManager`  | The network manager (manual hub assignment, exclusions)     |
-| `node.on/off(event)`   | `'role-changed'`, `'hub-changed'`, `'ready'` (every member runs on the hub — after a move, or once the last failed start succeeded on its retry), `'stopped'`   |
+| `node.on/off(event)`   | `'role-changed'`, `'hub-changed'`, `'ready'` (every member runs on the hub — after a move, or once the last failed start succeeded on its retry), `'stopped'`, `'sync-group-refused'` (the hub cut a member's sync group connection)   |
 
 ### HubRoutes
 
@@ -990,6 +997,107 @@ created on its first connection, once, however many connect at the same time.
 A connection that names no route, or several, is a legacy client and joins
 every route that exists (`legacySockets` counts them). `connectedNodes` lists
 the nodes connected to any route, as their clients said hello.
+
+A connection of a sync group — `addSocket(socket, [treeKey], { syncGroupId,
+subject })` — reaches that sync group's server of its route only, created on
+demand with stores of its own (`createStores(treeKey, syncGroupId)`,
+`serverOptions(treeKey, syncGroupId)`, `syncGroupId` set on the server). It
+names exactly one route. `server(treeKey, syncGroupId)`,
+`syncGroupServers(syncGroupId)` and `syncGroupIds` look them up;
+`removeSocket(socket, treeKey, syncGroupId?)` takes a connection off its
+server at once.
+
+### Sync groups
+
+A sync group is a set of clients that share a route's data with each other
+and with nobody else. The hub separates sync groups by giving each one a
+server per route, with stores of its own — never inside one server.
+
+**Hub side.** `NodeConfig.syncGroups` switches the hub service into sync
+group mode:
+
+```ts
+const node = new Node(
+  {
+    // …
+    syncGroups: {
+      // boolean | { allowed, reason? } | a promise of either
+      authorizeSubscription: async (subject, syncGroupId, treeKey) =>
+        (servedRoutes.has(treeKey) &&
+          (await members(syncGroupId)).includes(subject.user as string)) || {
+          allowed: false,
+          reason: 'not a member of this sync group',
+        },
+    },
+  },
+  deps,
+);
+
+// Later, when memberships changed:
+const cut = await node.recheckSubscriptions(); // [{ syncGroupId, treeKey, subject, reason }]
+```
+
+- A hub connection must name a sync group and a subject in its handshake
+  (`{ treeKeys: [treeKey], syncGroupId, subject }`), and exactly one route;
+  `authorizeSubscription(subject, syncGroupId, treeKey)` decides on
+  everything else. A refusal without a
+  reason is sent as `subscription refused`, a check that throws as
+  `subscription check failed`.
+- **Refuse the routes you do not serve.** The hub creates a sync group's
+  server of a route on its first connection; a check that ignores `treeKey`
+  lets a subject make the hub create servers for invented routes. Servers of
+  a sync group are not released yet.
+- A revoked subscription stays until the app calls `recheckSubscriptions()`.
+  It asks for every connection the node keeps, those still being set up
+  included, all at once; a connection cut while it is set up is never
+  served.
+- Without `syncGroups`, a hub connection that names a sync group is refused
+  with `sync groups are not enabled`; everything else works as before.
+- Peer reads are not checked.
+- **The subject is trusted as the handshake carries it.** The transport has
+  to verify it, e.g. as a signed token it checks in its middleware.
+- The hooks of the sync group's `server.db` see the subject in their
+  context: `{ peer, subject }`.
+
+**How a refusal reaches the connecting side.** The node's port check answers
+a `PortVerdict` `{ allowed, reason? }` for sync group connections, possibly
+as a promise. A transport awaits it and refuses with the reason in its
+connect error — in Socket.IO, `next(new Error(verdict.reason))` in the
+middleware, which the client receives as its `connect_error`:
+
+```ts
+io.use(async (socket, next) => {
+  const answer = await check(handshakeOf(socket.handshake.auth));
+  const allowed = typeof answer === 'boolean' ? answer : answer.allowed;
+  if (allowed) next();
+  else next(new Error(typeof answer === 'boolean' ? 'Not accepted' : answer.reason));
+});
+```
+
+A transport that only tests the answer for truth lets the connection
+through; the node then decides again when it arrives. Whenever the node
+refuses an arrived connection — there, or in `recheckSubscriptions()` — it
+sends `syncGroupEvents.refused` (`'syncGroup:refused'`) with
+`{ reason, syncGroupId?, treeKey? }` and disconnects it.
+
+**Member side.** A member names its sync group:
+
+```ts
+new ClientRoute({
+  treeKey: 'fileTree',
+  syncGroup: { syncGroupId: 'team-a', subject: signedToken },
+  openStores,
+});
+```
+
+- `connectHub` gets `{ treeKey, signal, syncGroupId, subject }`; put both
+  into the handshake. `connectPeer` gets the `syncGroupId`, so a peer reaches
+  the member of the same sync group.
+- One connection per sync group: a node keeps one member per route and sync
+  group (`Node.memberKey(treeKey, syncGroupId)`).
+- A `WorkerRoute` gets `syncGroupId` and `subject` in its launch context.
+- When the hub cuts a member, the node logs it and emits
+  `'sync-group-refused'` with the refusal.
 
 ## Peer reads
 

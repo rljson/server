@@ -175,6 +175,13 @@ describe('ClientRoute', () => {
         undefined,
       ]);
     });
+
+    it('report the sync group it subscribes to, none by default', () => {
+      const syncGroup = { syncGroupId: 'groupA', subject: { user: 'alice' } };
+
+      expect(ClientRoute.example().syncGroup).toBeUndefined();
+      expect(ClientRoute.example({ syncGroup }).syncGroup).toBe(syncGroup);
+    });
   });
 
   // ...........................................................................

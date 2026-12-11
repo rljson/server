@@ -20,18 +20,28 @@ export type { LogEntry, ServerLogger } from './logger.ts';
 export { ChannelSocket, createChannelPair } from './channel-socket.ts';
 export type { MessageChannelLike } from './channel-socket.ts';
 export { HubRoutes } from './hub-routes.ts';
-export type { HubRouteStores, HubRoutesOptions } from './hub-routes.ts';
-export { Node } from './node.ts';
+export type {
+  HubRouteStores,
+  HubRoutesOptions,
+  HubSocketOptions,
+} from './hub-routes.ts';
+export { Node, syncGroupEvents } from './node.ts';
 export type {
   ConnectRoute,
+  ConnectRouteOptions,
   CreatePortTransport,
   NodeConfig,
   NodeDeps,
   NodeEventName,
   NodeEvents,
   NodeHubChangedEvent,
+  PortCheck,
   PortHandshake,
   PortTransport,
+  PortVerdict,
+  SyncGroupCut,
+  SyncGroupRefusal,
+  SyncGroupsConfig,
 } from './node.ts';
 export { PeerFirstBs } from './peer-first-bs.ts';
 export { PeerFirstIo } from './peer-first-io.ts';
@@ -58,10 +68,11 @@ export type {
   RouteMember,
   RouteMemberContext,
   RoutePeerReads,
+  RouteSyncGroup,
 } from './route-member.ts';
 export type { StampOptions } from './ref-stamper.ts';
 export { Server } from './server.ts';
-export type { ServerOptions } from './server.ts';
+export type { AddSocketOptions, ServerOptions } from './server.ts';
 export type { SocketLike, SocketNamespaceBundle } from './socket-bundle.ts';
 export { SocketIoBridge } from './socket-io-bridge.ts';
 export {

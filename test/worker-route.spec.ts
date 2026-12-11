@@ -181,6 +181,7 @@ describe('WorkerRoute', () => {
       const { member } = createMember();
 
       expect(member.treeKey).toBe('aTree');
+      expect(member.syncGroup).toBeUndefined();
       expect(member.launches).toBe(0);
       expect(member.isRunning).toBe(false);
       expect(member.peerServer).toBeUndefined();
@@ -221,6 +222,24 @@ describe('WorkerRoute', () => {
         nodeId: 'nodeA',
         hubAddress: '10.0.0.1:3000',
         tag: 'route:aTree',
+      });
+    });
+
+    it('launches a worker of a sync group with its sync group and subject', async () => {
+      const syncGroup = { syncGroupId: 'groupA', subject: { user: 'alice' } };
+      const { member, launch } = createMember({ syncGroup });
+      expect(member.syncGroup).toBe(syncGroup);
+
+      await member.start(context({ ...syncGroup }));
+
+      expect(launch.mock.calls[0][0]).toStrictEqual({
+        treeKey: 'aTree',
+        route,
+        nodeId: 'nodeA',
+        hubAddress: '10.0.0.1:3000',
+        tag: 'route:aTree',
+        syncGroupId: 'groupA',
+        subject: { user: 'alice' },
       });
     });
 

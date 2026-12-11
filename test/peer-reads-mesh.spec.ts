@@ -111,7 +111,9 @@ const rawPeerConnection = async (node: MeshNode) => {
   return { io, bs, close: () => socket.disconnect() };
 };
 
-describe('Peer reads over real Socket.IO', () => {
+// Real sockets and four clients: under the load of the full suite the first
+// mesh of this file takes over 5 s on Windows, so it gets more time
+describe('Peer reads over real Socket.IO', { timeout: 20_000 }, () => {
   let mesh: PeerMesh;
 
   afterEach(async () => {

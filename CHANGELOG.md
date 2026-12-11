@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Sync groups: one server per sync group, with a subscription check
+
+- **`NodeConfig.syncGroups`** switches the hub service into sync group mode.
+  Every hub connection names a sync group and a subject in its handshake
+  (`PortHandshake.syncGroupId`, `subject`) and exactly one route;
+  `authorizeSubscription(subject, syncGroupId, treeKey)` decides whether it
+  may subscribe to that route; the tree key lets an app refuse routes it does
+  not serve, so a subject cannot make the hub create servers for invented
+  routes. A connection without a sync group or a subject is refused.
+  Without `syncGroups`, a hub connection that names a sync group is refused
+  with `sync groups are not enabled`; everything else is unchanged.
+- **Refusals carry their reason.** The port check answers a boolean as before
+  outside of sync groups and a `PortVerdict { allowed, reason? }`, possibly a
+  promise, for sync group connections; a transport refuses with the reason in
+  its connect error. A connection refused after it arrived is sent
+  `syncGroupEvents.refused` with the reason before it is disconnected.
+- **`node.recheckSubscriptions()`** asks `authorizeSubscription` again, in
+  parallel, for every sync group connection — those still being set up
+  included — and cuts the refused ones: off their server, refusal sent,
+  disconnected. A connection cut while it is set up is never served. It
+  returns what it cut, in the order the connections arrived. The connecting
+  node emits `'sync-group-refused'`.
+- **`HubRoutes`** keeps a server per sync group and route, each with stores
+  of its own: `addSocket(socket, treeKeys, { syncGroupId, subject })`,
+  `createStores(treeKey, syncGroupId)`, `serverOptions(treeKey,
+  syncGroupId)`, `server(treeKey, syncGroupId)`, `syncGroupServers`,
+  `syncGroupIds` and `removeSocket(socket, treeKey, syncGroupId?)`.
+- **`ServerOptions.syncGroupId`** names the server's sync group in the
+  context of `onRefArrived` and in its traffic logs.
+  **`server.addSocket(socket, { subject })`** serves the client with the
+  hook context `{ peer, subject }`.
+- **Members subscribe per sync group:** `ClientRoute` and `WorkerRoute` take
+  `syncGroup: { syncGroupId, subject }`; it reaches the member context, the
+  `connectHub` options and a worker's launch context, and peer reads name the
+  sync group. A node keeps one member per route and sync group
+  (`Node.memberKey`, `removeMember(treeKey, syncGroupId)`).
+- Not yet: checks of peer reads, verifying the subject (the transport has to),
+  several sync groups in one connection, measuring connections.
+
 ### Built on the newest `@rljson` packages
 
 - `@rljson/db`, `@rljson/io` and `@rljson/rljson` are the newest

@@ -6,6 +6,7 @@
 
 import { Bs, BsPeer } from '@rljson/bs';
 import { Io, IoPeer } from '@rljson/io';
+import { Json } from '@rljson/json';
 import { Route } from '@rljson/rljson';
 
 import { ChannelSocket, MessageChannelLike } from './channel-socket.ts';
@@ -20,6 +21,7 @@ import {
   PeerReadBounds,
   RouteMember,
   RouteMemberContext,
+  RouteSyncGroup,
 } from './route-member.ts';
 import { normalizeSocketBundle, SocketLike } from './socket-bundle.ts';
 
@@ -78,6 +80,15 @@ export interface WorkerLaunchContext {
 
   /** Bounds of peer reads; undefined while they are off. */
   readonly peerReads?: PeerReadBounds;
+
+  /**
+   * The sync group the worker's hub connection names in its handshake;
+   * absent outside of sync groups.
+   */
+  readonly syncGroupId?: string;
+
+  /** Who the worker acts for in its sync group; absent outside of one. */
+  readonly subject?: Json;
 }
 
 // #############################################################################
@@ -106,6 +117,9 @@ export interface WorkerRouteOptions {
 
   /** Bounds of serving peers in this process. */
   serve?: Omit<PeerReadServerOptions, 'logger'>;
+
+  /** The sync group the member subscribes to, see {@link RouteMember}. */
+  syncGroup?: RouteSyncGroup;
 }
 
 // #############################################################################
@@ -146,6 +160,12 @@ export class WorkerRoute implements RouteMember {
   /** The route's tree key. */
   get treeKey(): string {
     return this._options.treeKey;
+  }
+
+  // ...........................................................................
+  /** The sync group the member subscribes to, if any. */
+  get syncGroup(): RouteSyncGroup | undefined {
+    return this._options.syncGroup;
   }
 
   // ...........................................................................
@@ -256,6 +276,9 @@ export class WorkerRoute implements RouteMember {
       hubAddress: context.hubAddress,
       tag,
       ...(context.peerReads ? { peerReads: context.peerReads.bounds } : {}),
+      ...(context.syncGroupId === undefined
+        ? {}
+        : { syncGroupId: context.syncGroupId, subject: context.subject }),
     });
 
     if (!current()) {
