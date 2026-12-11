@@ -58,7 +58,7 @@
     "@rljson/hash": "0.0.22",
     "@rljson/io": "0.0.92",
     "@rljson/json": "0.0.23",
-    "@rljson/network": "0.0.29",
+    "@rljson/network": "0.1.0",
     "@rljson/rljson": "0.0.92"
   },
   "pnpm": {
