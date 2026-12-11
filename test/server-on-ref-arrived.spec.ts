@@ -68,6 +68,150 @@ describe('Server.onRefArrived & tenant-keyed multicast', () => {
     await server.tearDown();
   });
 
+  it('keeps the tenant path as it was on a server without a sync group', async () => {
+    const logger = new BufferedLogger();
+    const io = new IoMem();
+    await io.init();
+    const route = Route.fromFlat('legacyTenantRoute');
+
+    const calls: unknown[] = [];
+    const server = new Server(route, io, new BsMem(), {
+      logger,
+      onRefArrived: (ctx) => {
+        calls.push(ctx);
+      },
+    });
+    await server.init();
+    expect(server.syncGroupId).toBeUndefined();
+
+    const sender = new SocketMock();
+    const sameTenant = new SocketMock();
+    const otherTenant = new SocketMock();
+    for (const socket of [sender, sameTenant, otherTenant]) socket.connect();
+    (sender as any).data = { tenantId: 't1' };
+    (sameTenant as any).data = { tenantId: 't1' };
+    (otherTenant as any).data = { tenantId: 't2' };
+    await server.addSocket(sender);
+    await server.addSocket(sameTenant);
+    await server.addSocket(otherTenant);
+    const sameSeen = vi.fn();
+    const otherSeen = vi.fn();
+    sameTenant.on(route.flat, sameSeen);
+    otherTenant.on(route.flat, otherSeen);
+
+    sender.emit(route.flat, { r: 'ref-legacy' });
+    await waitMicrotasks();
+
+    const [from, to] = [...server.clients.keys()];
+    expect(calls).toEqual([
+      {
+        tenantId: 't1',
+        route: '/legacyTenantRoute',
+        ref: 'ref-legacy',
+        sourceNodeId: from,
+      },
+    ]);
+    expect(sameSeen).toHaveBeenCalledTimes(1);
+    expect(otherSeen).not.toHaveBeenCalled();
+    // A SocketMock hears its own emits: the receiver's copy comes back in.
+    expect(logger.byLevel('traffic').map((e) => e.data)).toEqual([
+      { ref: 'ref-legacy', from, tenantId: 't1' },
+      { ref: 'ref-legacy', from, to, tenantId: 't1' },
+      { ref: 'ref-legacy', from: to, tenantId: 't1' },
+    ]);
+
+    await server.tearDown();
+  });
+
+  it('names its sync group in the hook context and in its traffic logs', async () => {
+    const logger = new BufferedLogger();
+    const io = new IoMem();
+    await io.init();
+    const route = Route.fromFlat('syncGroupRoute');
+
+    const calls: unknown[] = [];
+    const server = new Server(route, io, new BsMem(), {
+      logger,
+      syncGroupId: 'groupA',
+      onRefArrived: (ctx) => {
+        calls.push(ctx);
+      },
+    });
+    await server.init();
+    expect(server.syncGroupId).toBe('groupA');
+
+    const sender = new SocketMock();
+    const receiver = new SocketMock();
+    sender.connect();
+    receiver.connect();
+    await server.addSocket(sender);
+    await server.addSocket(receiver);
+
+    sender.emit(route.flat, { r: 'ref-group' });
+    await waitMicrotasks();
+
+    const [from, to] = [...server.clients.keys()];
+    expect(calls).toEqual([
+      {
+        tenantId: undefined,
+        syncGroupId: 'groupA',
+        route: '/syncGroupRoute',
+        ref: 'ref-group',
+        sourceNodeId: from,
+      },
+    ]);
+    expect(logger.byLevel('traffic').map((e) => e.data)).toEqual([
+      { ref: 'ref-group', from, tenantId: undefined, syncGroupId: 'groupA' },
+      {
+        ref: 'ref-group',
+        from,
+        to,
+        tenantId: undefined,
+        syncGroupId: 'groupA',
+      },
+      {
+        ref: 'ref-group',
+        from: to,
+        tenantId: undefined,
+        syncGroupId: 'groupA',
+      },
+    ]);
+    expect(logger.byLevel('info')[0].data).toEqual({
+      route: '/syncGroupRoute',
+      syncGroupId: 'groupA',
+    });
+
+    await server.tearDown();
+  });
+
+  it('names its sync group when onRefArrived fails', async () => {
+    const logger = new BufferedLogger();
+    const io = new IoMem();
+    await io.init();
+    const route = Route.fromFlat('syncGroupFailRoute');
+    const server = new Server(route, io, new BsMem(), {
+      logger,
+      syncGroupId: 'groupA',
+      onRefArrived: () => {
+        throw new Error('archive down');
+      },
+    });
+    await server.init();
+    const sender = new SocketMock();
+    sender.connect();
+    await server.addSocket(sender);
+    const [from] = [...server.clients.keys()];
+
+    sender.emit(route.flat, { r: 'ref-fail' });
+    await waitMicrotasks();
+
+    expect(logger.byLevel('error').map((e) => e.data)).toEqual([
+      { ref: 'ref-fail', from, tenantId: undefined, syncGroupId: 'groupA' },
+    ]);
+
+    await server.tearDown();
+  });
+
   it('passes tenantId=undefined when sender has no data.tenantId', async () => {
     const io = new IoMem();
     await io.init();

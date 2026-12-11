@@ -6,6 +6,7 @@
 
 import { Bs, BsMem } from '@rljson/bs';
 import { Io, IoMem } from '@rljson/io';
+import { Json } from '@rljson/json';
 import { Route } from '@rljson/rljson';
 
 import { Client, ClientOptions } from './client.ts';
@@ -54,6 +55,22 @@ export interface RoutePeerReads {
 
 // #############################################################################
 /**
+ * The sync group a route member subscribes to on the hub, and who it acts
+ * for. Its connection reaches that sync group's server of the route only.
+ */
+export interface RouteSyncGroup {
+  /** The sync group. */
+  readonly syncGroupId: string;
+
+  /**
+   * Who the member acts for. The hub decides by it whether the member may
+   * subscribe; the transport carries it and has to make it trustworthy.
+   */
+  readonly subject: Json;
+}
+
+// #############################################################################
+/**
  * What a route member gets from its node when it starts.
  */
 export interface RouteMemberContext {
@@ -70,7 +87,17 @@ export interface RouteMemberContext {
   readonly hubAddress: string;
 
   /**
-   * Opens a connection to the hub for this route.
+   * The member's sync group, see {@link RouteMember.syncGroup}; absent for a
+   * member outside of sync groups.
+   */
+  readonly syncGroupId?: string;
+
+  /** Who the member acts for in its sync group; absent outside of one. */
+  readonly subject?: Json;
+
+  /**
+   * Opens a connection to the hub for this route — and the member's sync
+   * group, if it has one.
    * @param signal - Aborts when the member is stopped meanwhile.
    */
   connectHub(signal: AbortSignal): Promise<SocketLike>;
@@ -93,6 +120,13 @@ export interface RouteMemberContext {
 export interface RouteMember {
   /** The route's tree key. */
   readonly treeKey: string;
+
+  /**
+   * The sync group the member subscribes to. A node keeps one member per
+   * route and sync group, each with a connection of its own. Omitted, the
+   * member takes part in the route outside of sync groups.
+   */
+  readonly syncGroup?: RouteSyncGroup;
 
   /**
    * Connects to the hub and starts syncing.
@@ -188,6 +222,9 @@ export interface ClientRouteOptions {
 
   /** Bounds of serving peers. */
   serve?: Omit<PeerReadServerOptions, 'logger'>;
+
+  /** The sync group the member subscribes to, see {@link RouteMember}. */
+  syncGroup?: RouteSyncGroup;
 }
 
 // #############################################################################
@@ -238,6 +275,12 @@ export class ClientRoute implements RouteMember {
   /** The route's tree key. */
   get treeKey(): string {
     return this._options.treeKey;
+  }
+
+  // ...........................................................................
+  /** The sync group the member subscribes to, if any. */
+  get syncGroup(): RouteSyncGroup | undefined {
+    return this._options.syncGroup;
   }
 
   // ...........................................................................

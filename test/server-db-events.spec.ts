@@ -13,7 +13,7 @@ import { Rljson, Route, TableCfg } from '@rljson/rljson';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { Server } from '../src/server';
+import { AddSocketOptions, Server } from '../src/server';
 import { SocketNamespaceBundle } from '../src/socket-bundle.ts';
 import { SocketIoBridge } from '../src/socket-io-bridge';
 
@@ -69,7 +69,7 @@ describe('Server, clients served through the event model of server.db', () => {
   });
 
   /** A hub holding a car of alice and one of bob, and one connected client */
-  const setUp = async (events?: DbEvents) => {
+  const setUp = async (events?: DbEvents, options?: AddSocketOptions) => {
     hubIo = new IoMem();
     await hubIo.init();
     await hubIo.isReady();
@@ -85,12 +85,15 @@ describe('Server, clients served through the event model of server.db', () => {
 
     harness = await createNamespaceHarness(1);
     const serverSide = harness.serverSockets[0] as any;
-    await server.addSocket({
-      ioUp: new SocketIoBridge(serverSide.ioUp),
-      ioDown: new SocketIoBridge(serverSide.ioDown),
-      bsUp: new SocketIoBridge(serverSide.bsUp),
-      bsDown: new SocketIoBridge(serverSide.bsDown),
-    } as SocketNamespaceBundle);
+    await server.addSocket(
+      {
+        ioUp: new SocketIoBridge(serverSide.ioUp),
+        ioDown: new SocketIoBridge(serverSide.ioDown),
+        bsUp: new SocketIoBridge(serverSide.bsUp),
+        bsDown: new SocketIoBridge(serverSide.bsDown),
+      } as SocketNamespaceBundle,
+      options,
+    );
 
     // The client reads and writes the hub's stores over its down channel
     const clientSide = harness.clientSockets[0] as any;
@@ -125,6 +128,36 @@ describe('Server, clients served through the event model of server.db', () => {
     expect(
       ownersOf(await server!.io.readRows({ table: 'cars', where: {} })),
     ).toEqual(['alice', 'bob']);
+  });
+
+  it('tells the hooks who a client acts for, when it named a subject', async () => {
+    const events = DbEvents.example();
+    const hook = MockHook.example(events);
+    const subject = { user: 'alice', roles: ['reader'] };
+    const client = await setUp(events, { subject });
+
+    await client.readRows({ table: 'cars', where: {} });
+
+    const [clientId] = [...server!.clients.keys()];
+    expect(hook.reads.at(-1)!.context).toEqual({ peer: clientId, subject });
+  });
+
+  it('forgets the subject of a client once it is removed', async () => {
+    await setUp(undefined, { subject: { user: 'alice' } });
+    expect(server!['_subjects'].size).toBe(1);
+
+    const [clientId] = [...server!.clients.keys()];
+    await server!.removeSocket(clientId);
+
+    expect(server!['_subjects'].size).toBe(0);
+  });
+
+  it('forgets every subject when it is torn down', async () => {
+    await setUp(undefined, { subject: { user: 'alice' } });
+
+    await server!.tearDown();
+
+    expect(server!['_subjects'].size).toBe(0);
   });
 
   it('lets a hook refuse what a client writes', async () => {

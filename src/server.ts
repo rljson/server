@@ -16,6 +16,7 @@ import {
   Socket,
   SocketMock,
 } from '@rljson/io';
+import { Json } from '@rljson/json';
 import {
   AckPayload,
   ConnectorPayload,
@@ -245,12 +246,16 @@ export interface ServerOptions {
    * was set. The `sourceNodeId` is the server-internal client id for the
    * sender socket.
    *
+   * The `syncGroupId` field is {@link ServerOptions.syncGroupId}; absent on a
+   * server that serves no sync group.
+   *
    * Errors thrown by the hook are logged and DROP the ref (it is neither
    * archived nor multicast). This is intentional: archival failure must not
    * silently lose data downstream.
    */
   onRefArrived?: (ctx: {
     tenantId?: string;
+    syncGroupId?: string;
     route: string;
     ref: string;
     sourceNodeId: string;
@@ -291,6 +296,31 @@ export interface ServerOptions {
    * omitted. Needs the local cache.
    */
   upload?: UploadOptions;
+
+  /**
+   * The sync group this server serves: a set of clients that share the
+   * route's data with each other and with nobody else. A server serves one
+   * sync group at most; a second sync group gets a server, and stores, of its
+   * own.
+   *
+   * It names the server in its traffic logs and in the context of
+   * {@link ServerOptions.onRefArrived}. Omitted, both stay as before.
+   */
+  syncGroupId?: string;
+}
+
+// .............................................................................
+/**
+ * Options of {@link Server.addSocket}.
+ */
+export interface AddSocketOptions {
+  /**
+   * Who the connection acts for, as the transport verified it. Every read and
+   * write the client makes on the hub's stores carries it in the context of
+   * the hooks of {@link Server.db}: `{ peer, subject }`. Omitted, the context
+   * is `{ peer }`, as before.
+   */
+  subject?: Json;
 }
 
 // .............................................................................
@@ -550,6 +580,18 @@ export class Server extends BaseNode {
 
   private _tornDown = false;
 
+  /** See {@link ServerOptions.syncGroupId}. */
+  private readonly _syncGroupId?: string;
+
+  /**
+   * `{ syncGroupId }` on a server of a sync group, else empty: spread into
+   * logs and hook contexts, so a server without one writes them as before.
+   */
+  private readonly _syncGroupTag: { syncGroupId?: string };
+
+  /** The subject of each client that named one, see {@link AddSocketOptions}. */
+  private readonly _subjects = new Map<string, Json>();
+
   constructor(
     private _route: Route,
     protected _localIo: Io,
@@ -582,6 +624,9 @@ export class Server extends BaseNode {
     this._onRefArrived = options?.onRefArrived;
     this._stamper = options?.stamp ? new RefStamper(options.stamp) : undefined;
     this._headOf = options?.headOf ?? (() => '');
+    this._syncGroupId = options?.syncGroupId;
+    this._syncGroupTag =
+      this._syncGroupId === undefined ? {} : { syncGroupId: this._syncGroupId };
 
     // Sync protocol initialization
     this._syncConfig = options?.syncConfig;
@@ -593,6 +638,7 @@ export class Server extends BaseNode {
 
     this._logger.info('Server', 'Constructing server', {
       route: this._route.flat,
+      ...this._syncGroupTag,
     });
 
     // Start two-generation ref eviction
@@ -703,14 +749,18 @@ export class Server extends BaseNode {
   /**
    * Adds a client socket, rebuilds multis, and refreshes servers.
    * @param socket - Client socket to register.
+   * @param options - Who the connection acts for.
    * @returns The server instance.
    */
-  async addSocket(socket: SocketLike) {
+  async addSocket(socket: SocketLike, options?: AddSocketOptions) {
     const sockets = normalizeSocketBundle(socket);
     // attach a stable id to each socket
     const clientId = `client_${this._clients.size}_${Math.random()
       .toString(36)
       .slice(2)}`;
+    if (options?.subject !== undefined) {
+      this._subjects.set(clientId, options.subject);
+    }
 
     this._logger.info('Server', 'Adding client socket', { clientId });
 
@@ -1200,6 +1250,7 @@ export class Server extends BaseNode {
           ref,
           from: clientIdA,
           tenantId: senderTenantId,
+          ...this._syncGroupTag,
         });
 
         // The sender produced this state, so its node holds it — also when
@@ -1367,6 +1418,7 @@ export class Server extends BaseNode {
           try {
             await this._onRefArrived({
               tenantId: senderTenantId,
+              ...this._syncGroupTag,
               route: this._route.flat,
               ref,
               sourceNodeId: clientIdA,
@@ -1377,7 +1429,12 @@ export class Server extends BaseNode {
               'Server.Multicast',
               'onRefArrived hook failed; dropping ref',
               err,
-              { ref, from: clientIdA, tenantId: senderTenantId },
+              {
+                ref,
+                from: clientIdA,
+                tenantId: senderTenantId,
+                ...this._syncGroupTag,
+              },
             );
             this._answerGate(downA, {
               r: ref,
@@ -1433,6 +1490,7 @@ export class Server extends BaseNode {
             from: clientIdA,
             to: clientIdB,
             tenantId: senderTenantId,
+            ...this._syncGroupTag,
           });
 
           socketB.emit(this._route.flat, forwarded);
@@ -1466,6 +1524,11 @@ export class Server extends BaseNode {
 
   get route() {
     return this._route;
+  }
+
+  /** The sync group this server serves, see {@link ServerOptions.syncGroupId}. */
+  get syncGroupId(): string | undefined {
+    return this._syncGroupId;
   }
 
   /**
@@ -2387,7 +2450,15 @@ export class Server extends BaseNode {
             this._backpressure.onThrottle?.(waitedMs, queuedBytes);
           },
         });
-        const ioServer = new IoServer(this._db.ioFor({ peer: clientId }));
+        // A client without a subject keeps the context `{ peer }` exactly.
+        const subject = this._subjects.get(clientId as string);
+        const ioServer = new IoServer(
+          this._db.ioFor(
+            subject === undefined
+              ? { peer: clientId }
+              : { peer: clientId, subject },
+          ),
+        );
         this._ioServers.set(pending.ioDown, { ioServer, gated });
         await ioServer.addSocket(gated);
 
@@ -2461,6 +2532,7 @@ export class Server extends BaseNode {
   async removeSocket(clientId: string): Promise<void> {
     this._healthStrikes.delete(clientId);
     this._forgetHello(clientId);
+    this._subjects.delete(clientId);
     const client = this._clients.get(clientId);
     if (!client) return;
 
@@ -2577,6 +2649,7 @@ export class Server extends BaseNode {
 
     // Clear all client-related data
     this._clients.clear();
+    this._subjects.clear();
     this._pendingSockets = [];
     this._ioServers.clear();
 

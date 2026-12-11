@@ -9,7 +9,7 @@
   "name": "@rljson/server",
 
   // 1-2 sentence summary about this repo.
-  "summary": "Network layer of Rljson. Node: one port in every role, a hub service for every route (HubRoutes, one Server each), route members that follow the elected hub (ClientRoute in process, WorkerRoute in a worker over ChannelSocket). Client keeps writes local and pulls by ref (local, peers, hub). Peer reads: read announced data from its sender and the route's holders first, spread over them, hub as fallback. Clients read and write the hub through server.db: DbEvents hooks see every request, context { peer }. Uploads (option upload): limits and table check as a write hook, refs relayed only once the hub's store holds them (gate, Client.announce).",
+  "summary": "Network layer of Rljson. Node: one port in every role, a hub service for every route (HubRoutes, one Server each), route members that follow the elected hub (ClientRoute in process, WorkerRoute in a worker over ChannelSocket). Client keeps writes local and pulls by ref (local, peers, hub). Peer reads: read announced data from its sender and the route's holders first, spread over them, hub as fallback. Clients read and write the hub through server.db: DbEvents hooks see every request, context { peer, subject? }. Sync group mode: one Server per sync group and route, subscription check (authorizeSubscription, recheckSubscriptions), refusal with reason. Uploads (option upload): limits and table check as a write hook, refs relayed only once the hub's store holds them (gate, Client.announce).",
 
   // 1-3 bullet points: the problem space.
   "domain": [
@@ -17,7 +17,8 @@
     "a node's whole lifecycle: election, hub service, route members, workers",
     "hub load: peer reads from senders, holders (held via MissingRows) and site nodes; bulk reads spread, bounded per peer; read-only, one hop; blobs as blocks",
     "sync protocol on the hub: ACK, gap-fill, stamps, bootstrap and state beacon for every head of a route with its holders, backpressure",
-    "uploads into the hub's store: bounded writes, table definitions kept, completeness gate before relay (held / missing)"
+    "uploads into the hub's store: bounded writes, table definitions kept, completeness gate before relay (held / missing)",
+    "sync groups: servers and stores per sync group, subscription check of subject and sync group in the port handshake, recheck and cut; peer reads unchecked, subject verified by the transport"
   ],
 
   // The repos this one depends on and the repos depending on it.
