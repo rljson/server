@@ -25,7 +25,7 @@ export type {
   HubRoutesOptions,
   HubSocketOptions,
 } from './hub-routes.ts';
-export { Node, syncGroupEvents } from './node.ts';
+export { Node, SubscriptionRefusedError, syncGroupEvents } from './node.ts';
 export type {
   ConnectRoute,
   ConnectRouteOptions,

@@ -919,13 +919,17 @@ await node.start();
 
 `createPortTransport(port)` returns a `PortTransport`:
 
-- `accept(check)` — the node's gate. Refuse a connection whose handshake fails
-  it **before** accepting it (a Socket.IO middleware), so the client gets a
-  connect error and retries. The node accepts peers always and route clients
-  only while it is hub — a client that dials a node that is not hub fails fast
-  instead of syncing with nobody.
+- `accept(check)` — the node's gate, `check: (handshake) => boolean`. Refuse a
+  connection whose handshake fails it **before** accepting it (a Socket.IO
+  middleware), so the client gets a connect error and retries. The node
+  accepts peers always and route clients only while it is hub — a client that
+  dials a node that is not hub fails fast instead of syncing with nobody.
+- `acceptVerdicts?(check)` — optional, for a transport that can wait for a
+  verdict and refuse a sync group subscription in its handshake, with the
+  reason (see [Sync groups](#sync-groups)). A node calls it instead of
+  `accept` when the transport has it.
 - `onConnection(handler)` — every accepted connection with its handshake
-  `{ treeKeys?, peerRead? }`.
+  `{ treeKeys?, peerRead?, syncGroupId?, subject? }`.
 - `close()`.
 
 The port is the target of the network's probes too, so the node switches the
@@ -955,7 +959,9 @@ A member is a `RouteMember`: `start(context)`, `stop()`, `servePeer(socket)`,
 - Members move on every role, hub or topology change, after
   `reconnectDelayMs` (1500 ms), one move at a time.
 - A member whose start fails is started again after `retryMs` (3000 ms) while
-  the hub stays the same.
+  the hub stays the same — unless the hub refused its sync group subscription
+  (see [Sync groups](#sync-groups)): such a member waits for another hub or
+  `node.restartMember()`.
 - A drift check (`driftCheckMs`, 30 000 ms) moves members an event left behind.
 - **Alone** (`aloneHubMs`, 12 000 ms): the network elects nobody without
   peers to probe. A node that knows no peer and no hub for that long acts as
@@ -983,10 +989,11 @@ A member is a `RouteMember`: `start(context)`, `stop()`, `servePeer(socket)`,
 | `node.openPort()`      | Open them again                                             |
 | `node.addMember(m)`    | Take part in a route from now on; starts on the current hub |
 | `node.removeMember(k, g?)` | Leave a route — of sync group `g`, if given: its member stops and is closed |
+| `node.restartMember(k, g?)` | Start a member again on the current hub — e.g. one the hub refused, once its subject may subscribe; returns whether it started |
 | `node.recheckSubscriptions()` | Sync group mode: ask `authorizeSubscription` again for every connection, those still being set up included, and cut the refused ones; returns the cuts |
 | `node.subscriptionCount` | Hub connections of sync groups, those still being set up included |
 | `node.networkManager`  | The network manager (manual hub assignment, exclusions)     |
-| `node.on/off(event)`   | `'role-changed'`, `'hub-changed'`, `'ready'` (every member runs on the hub — after a move, or once the last failed start succeeded on its retry), `'stopped'`, `'sync-group-refused'` (the hub cut a member's sync group connection)   |
+| `node.on/off(event)`   | `'role-changed'`, `'hub-changed'`, `'ready'` (every member runs on the hub — after a move, or once the last failed start succeeded on its retry), `'stopped'`, `'sync-group-refused'` (the hub refused a member's sync group subscription, in the handshake or on its connection)   |
 
 ### HubRoutes
 
@@ -1000,9 +1007,11 @@ the nodes connected to any route, as their clients said hello.
 
 A connection of a sync group — `addSocket(socket, [treeKey], { syncGroupId,
 subject })` — reaches that sync group's server of its route only, created on
-demand with stores of its own (`createStores(treeKey, syncGroupId)`,
-`serverOptions(treeKey, syncGroupId)`, `syncGroupId` set on the server). It
-names exactly one route. `server(treeKey, syncGroupId)`,
+demand with stores of its own (`createSyncGroupStores(treeKey, syncGroupId)`,
+`serverOptions(treeKey, syncGroupId)`, `syncGroupId` set on the server). The
+hub's `createStores(treeKey)` is never asked for a server of a sync group;
+without `createSyncGroupStores` the hub refuses to create one. It names
+exactly one route. `server(treeKey, syncGroupId)`,
 `syncGroupServers(syncGroupId)` and `syncGroupIds` look them up;
 `removeSocket(socket, treeKey, syncGroupId?)` takes a connection off its
 server at once.
@@ -1012,6 +1021,15 @@ server at once.
 A sync group is a set of clients that share a route's data with each other
 and with nobody else. The hub separates sync groups by giving each one a
 server per route, with stores of its own — never inside one server.
+
+> **Sync groups are not access control yet.** They separate the hub's
+> servers, and `authorizeSubscription` decides who subscribes to which. But
+> **peer reads are not checked**: whoever reaches a node's port reads any
+> member's local stores, with a handshake `{ peerRead: true, treeKeys:
+> [treeKey], syncGroupId }` — in every role, in either mode. And the node
+> **does not verify the subject**: it trusts it as the transport hands it
+> over. Until both are checked, keep a node's port where only trusted nodes
+> reach it, and let the transport verify the subject.
 
 **Hub side.** `NodeConfig.syncGroups` switches the hub service into sync
 group mode:
@@ -1028,6 +1046,12 @@ const node = new Node(
           allowed: false,
           reason: 'not a member of this sync group',
         },
+      // Required: the stores of each sync group's server of a route. The
+      // hub's own createStores(treeKey) is never used for them.
+      createStores: async (treeKey, syncGroupId) => ({
+        io: myRelayIo(`${syncGroupId}/${treeKey}`),
+        bs: myRelayBs(`${syncGroupId}/${treeKey}`),
+      }),
     },
   },
   deps,
@@ -1051,33 +1075,55 @@ const cut = await node.recheckSubscriptions(); // [{ syncGroupId, treeKey, subje
   It asks for every connection the node keeps, those still being set up
   included, all at once; a connection cut while it is set up is never
   served.
+- **Every server of a sync group gets its stores from
+  `syncGroups.createStores(treeKey, syncGroupId)`** — required in this mode,
+  so a sync group never silently shares the stores of another one.
 - Without `syncGroups`, a hub connection that names a sync group is refused
   with `sync groups are not enabled`; everything else works as before.
-- Peer reads are not checked.
+- Peer reads are not checked (see the note above).
 - **The subject is trusted as the handshake carries it.** The transport has
   to verify it, e.g. as a signed token it checks in its middleware.
 - The hooks of the sync group's `server.db` see the subject in their
   context: `{ peer, subject }`.
 
-**How a refusal reaches the connecting side.** The node's port check answers
-a `PortVerdict` `{ allowed, reason? }` for sync group connections, possibly
-as a promise. A transport awaits it and refuses with the reason in its
-connect error — in Socket.IO, `next(new Error(verdict.reason))` in the
-middleware, which the client receives as its `connect_error`:
+**How a refusal reaches the connecting side.** A transport with
+`acceptVerdicts(check)` gets the node's full check (`PortCheck`): it answers a
+`PortVerdict` `{ allowed, reason? }` for sync group connections, possibly as a
+promise. The transport awaits it and refuses with the reason in its connect
+error, marked as a refusal — in Socket.IO, an error with the reason as message
+and `data` handed to `next` in the middleware, which the client receives as
+its `connect_error`. `false` is no refusal of a subscription (the node is not
+hub): the client retries.
 
 ```ts
+// The port
+const transport: PortTransport = {
+  accept: (c) => (check = c), // used only by nodes without acceptVerdicts support
+  acceptVerdicts: (c) => (check = c),
+  onConnection: (h) => (handler = h),
+  close,
+};
 io.use(async (socket, next) => {
   const answer = await check(handshakeOf(socket.handshake.auth));
-  const allowed = typeof answer === 'boolean' ? answer : answer.allowed;
-  if (allowed) next();
-  else next(new Error(typeof answer === 'boolean' ? 'Not accepted' : answer.reason));
+  if (answer === true || (typeof answer === 'object' && answer.allowed)) next();
+  else if (typeof answer === 'object') {
+    next(Object.assign(new Error(answer.reason), { data: { refused: true } }));
+  } else next(new Error('Not accepted'));
 });
+
+// connectHub
+socket.once('connect_error', (error) =>
+  reject(error.data?.refused ? new SubscriptionRefusedError(error.message) : error),
+);
 ```
 
-A transport that only tests the answer for truth lets the connection
-through; the node then decides again when it arrives. Whenever the node
-refuses an arrived connection — there, or in `recheckSubscriptions()` — it
-sends `syncGroupEvents.refused` (`'syncGroup:refused'`) with
+A transport with `accept(check)` only — typed `(handshake) => boolean`, as
+before sync groups — gets a synchronous check: peers pass, route clients only
+while the node is hub, and in sync group mode a connection passes when it
+names a sync group, a subject and one route. `authorizeSubscription` is then
+asked when the connection arrives. Whenever the node refuses an arrived
+connection — there, or in `recheckSubscriptions()` — it sends
+`syncGroupEvents.refused` (`'syncGroup:refused'`) with
 `{ reason, syncGroupId?, treeKey? }` and disconnects it.
 
 **Member side.** A member names its sync group:
@@ -1096,8 +1142,19 @@ new ClientRoute({
 - One connection per sync group: a node keeps one member per route and sync
   group (`Node.memberKey(treeKey, syncGroupId)`).
 - A `WorkerRoute` gets `syncGroupId` and `subject` in its launch context.
-- When the hub cuts a member, the node logs it and emits
-  `'sync-group-refused'` with the refusal.
+- When the hub refuses or cuts a member, the node logs it and emits
+  `'sync-group-refused'` with the refusal — for a refusal on the connection,
+  and for one in the handshake: the start of a member that rejects with a
+  `SubscriptionRefusedError` (as `ClientRoute` does when `connectHub` throws
+  it).
+- **A refused member is not started again on its own.** Asking again would
+  only be refused again, so the node does not retry a start the hub refused —
+  in the handshake, or on the connection the start opened. The member starts
+  again when the hub changes (every member moves then), or when the app calls
+  `node.restartMember(treeKey, syncGroupId)`, e.g. after the subject got the
+  right. Any other failed start is retried after `retryMs` as before. A
+  `WorkerRoute` connects to the hub on its own: the node sees no refusal of
+  its connection.
 
 ## Peer reads
 

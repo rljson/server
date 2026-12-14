@@ -76,18 +76,30 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
 
 - **A sync group gets servers of its own, never a filter inside one.**
   `HubRoutes` keys servers by sync group and tree key, each with stores from
-  `createStores(treeKey, syncGroupId)`. Never separate sync groups inside one
+  `createSyncGroupStores(treeKey, syncGroupId)` — in a `Node`, the required
+  `SyncGroupsConfig.createStores`. Never take the hub's `createStores` for a
+  sync group server: it knows no sync group and would hand every sync group
+  the same stores. Never separate sync groups inside one
   `Server` the way `tenantId` filters the multicast: the gap fill, the heads,
   the ACK count and the `_db` cascade are shared by every client of a server.
 - **Without the new options nothing changes.** `createStores`,
   `serverOptions`, `hub.addSocket`, `connectHub` and `connectPeer` are called
   with exactly the arguments they got before; logs and hook contexts carry
   `syncGroupId` only on a server of a sync group. The `tenantId` path stays.
-- **The port check answers a boolean outside of sync groups**, a
+- **`PortTransport.accept` keeps its boolean check** (`(handshake) =>
+  boolean`, as in 0.5.1): never widen its type, it breaks every transport
+  that stores the check. A transport with `accept` only gets `_acceptsNow`
+  (no `authorizeSubscription`; asked on arrival). The full `PortCheck` goes
+  to the optional `acceptVerdicts`: a boolean outside of sync groups, a
   `PortVerdict` (maybe a promise) for them. `_onConnection` awaits only a
   promise: a legacy connection is decided synchronously, as before.
 - **A refusal carries its reason:** in the transport's connect error, or as
   `syncGroupEvents.refused` before a disconnect (arrival, recheck).
+- **A refused member is not retried.** `_startMember` stops on a
+  `SubscriptionRefusedError` (handshake; emits `sync-group-refused`) and on a
+  start that failed after `syncGroupEvents.refused` arrived on its own
+  connection (`onRefused` of its context). It starts again on a hub change
+  or `restartMember`. Every other failure keeps retrying after `retryMs`.
 - **A subscription is kept before its first await.** `_onConnection` puts a
   sync group connection into `_subscriptions` (with its `disconnect`
   listener, and drops one already disconnected) before the arrival check,
@@ -99,8 +111,14 @@ Server layer for the RLJSON ecosystem. Depends on `@rljson/rljson`, `@rljson/io`
 - **`authorizeSubscription(subject, syncGroupId, treeKey)`** gets the route
   at the handshake, on arrival and in the recheck, which asks all in
   parallel and cuts in the order they were kept.
-- **Not checked, by design for now:** peer reads, the subject itself (the
-  transport verifies it). See README.architecture.md, Sync groups.
+- **Sync groups are not access control yet.** Not checked, by design for
+  now: peer reads (`servePeer` answers anybody who reaches the port, in every
+  state) and the subject itself (the transport verifies it). Say so wherever
+  sync groups are documented. See README.architecture.md, Sync groups.
+- **Type tests:** `test/public-types.test-d.ts` implements the public types
+  as apps do; vitest's typecheck runs tsc over `tsconfig.typecheck.json`,
+  which also checks the node and hub tests and `test/helpers/node-network.ts`
+  (tsconfig.json checks `src` only, rootDir `src`).
 
 <!-- helix:claude_md:start -->
 
