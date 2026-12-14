@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Sync groups: transports keep compiling, stores per sync group, refusals stop retries
+
+- **`PortTransport.accept(check)` takes the boolean check of 0.5.1 again**
+  (`(handshake) => boolean`), so a transport that stores the check compiles
+  as before. A transport that can wait for a verdict and refuse a
+  subscription in its handshake implements the new optional
+  **`acceptVerdicts(check: PortCheck)`**; a node gives it the full check and
+  gives `accept` only the synchronous part — peers, hub role, and in sync
+  group mode a sync group, a subject and one route. For a transport with
+  `accept` only, `authorizeSubscription` is asked when the connection
+  arrives, and a refusal is sent on `syncGroupEvents.refused` before the
+  disconnect. `PortCheck` and `PortVerdict` stay exported.
+- **`SyncGroupsConfig.createStores(treeKey, syncGroupId)` is required** and
+  makes the stores of every server of a sync group. The hub's
+  `createStores(treeKey)` is never asked for one any more, so a factory that
+  knows nothing of sync groups can no longer hand all sync groups of a route
+  the same stores. A `HubRoutes` on its own takes the new
+  `createSyncGroupStores(treeKey, syncGroupId)` and refuses to create a server
+  of a sync group without it. `HubRoutesOptions.createStores` is typed with
+  the tree key only; a factory written for 0.6.0, with an optional second
+  parameter, still fits. Without sync group mode every factory is called as
+  before.
+- **A refusal in the handshake is reported and not retried.** The new
+  **`SubscriptionRefusedError(reason)`** is what an app's `connectHub` throws
+  when the connect error carries a refusal of the subscription. A member
+  whose start rejects with it emits `'sync-group-refused'`, as a refusal on a
+  live connection does, and is no longer started again every `retryMs` —
+  each retry asked `authorizeSubscription` again for as long as the node ran.
+  The same holds for a start that failed after the hub refused the
+  subscription on the connection the start opened. Such a member starts
+  again when the hub changes or on the new **`node.restartMember(treeKey,
+  syncGroupId?)`**. Ordinary connect errors are retried as before.
+- **Sync groups are not access control yet**, and the docs now say so where
+  sync groups are described: peer reads are not checked — whoever reaches a
+  node's port reads any member's local stores — and the node does not
+  verify the subject.
+- The tests that use the public types of the node and the hub, and a new
+  type test of those types as apps implement them, are type-checked by
+  vitest (`tsconfig.typecheck.json`).
+
+## [0.6.0]
+
 ### Sync groups: one server per sync group, with a subscription check
 
 - **`NodeConfig.syncGroups`** switches the hub service into sync group mode.
@@ -40,6 +82,10 @@
   (`Node.memberKey`, `removeMember(treeKey, syncGroupId)`).
 - Not yet: checks of peer reads, verifying the subject (the transport has to),
   several sync groups in one connection, measuring connections.
+- **Known problem:** the type of `PortTransport.accept` changed to take a
+  `PortCheck`, which broke the build of every transport that declares or
+  stores the check as `(handshake) => boolean` (TS2322); the run time is not
+  affected. Fixed in the next release.
 
 ### Built on the newest `@rljson` packages
 

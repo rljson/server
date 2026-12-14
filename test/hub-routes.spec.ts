@@ -214,12 +214,18 @@ describe('HubRoutes', () => {
   // ...........................................................................
   describe('sync groups', () => {
     it('relays a ref only within its sync group, over servers and stores of its own', async () => {
-      const createStores = vi.fn(async () => {
+      const stores = async () => {
         const io = new IoMem();
         await io.init();
         return { io, bs: new BsMem() };
+      };
+      const createStores = vi.fn(stores);
+      const createSyncGroupStores = vi.fn(stores);
+      hub = new HubRoutes({
+        treeKeys: ['aTree'],
+        createStores,
+        createSyncGroupStores,
       });
-      hub = new HubRoutes({ treeKeys: ['aTree'], createStores });
       await hub.init();
       const legacy = await connect(hub, ['aTree']);
       const a1 = await connect(hub, ['aTree'], { syncGroupId: 'groupA' });
@@ -232,8 +238,9 @@ describe('HubRoutes', () => {
       a1.clientSide.emit('/aTree', { o: 'a1', r: 'ref-a' });
 
       expect([onA2, onB1, onLegacy]).toEqual([['ref-a'], [], []]);
-      expect(createStores.mock.calls).toEqual([
-        ['aTree'],
+      // The hub's own factory never makes stores of a sync group.
+      expect(createStores.mock.calls).toEqual([['aTree']]);
+      expect(createSyncGroupStores.mock.calls).toEqual([
         ['aTree', 'groupA'],
         ['aTree', 'groupB'],
       ]);
@@ -298,21 +305,40 @@ describe('HubRoutes', () => {
     });
 
     it('creates a sync group server once when several connect to it at the same time', async () => {
-      const createStores = vi.fn(async () => {
+      const createSyncGroupStores = vi.fn(async () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
         const io = new IoMem();
         await io.init();
         return { io };
       });
-      hub = new HubRoutes({ createStores });
+      hub = HubRoutes.example({ createSyncGroupStores });
 
       await Promise.all([
         connect(hub, ['aTree'], { syncGroupId: 'groupA' }),
         connect(hub, ['aTree'], { syncGroupId: 'groupA' }),
       ]);
 
-      expect(createStores.mock.calls).toEqual([['aTree', 'groupA']]);
+      expect(createSyncGroupStores.mock.calls).toEqual([['aTree', 'groupA']]);
       expect(hub.server('aTree', 'groupA')!.clients.size).toBe(2);
+    });
+
+    it('creates no server of a sync group without a store factory for sync groups', async () => {
+      const createStores = vi.fn(HubRoutes.example()['_options'].createStores);
+      hub = new HubRoutes({ createStores });
+
+      await expect(
+        connect(hub, ['aTree'], { syncGroupId: 'groupA' }),
+      ).rejects.toThrow(
+        'No store factory for sync groups (createSyncGroupStores): ' +
+          'cannot create route aTree of sync group groupA',
+      );
+      // Never the stores of the routes outside of sync groups instead.
+      expect(createStores).not.toHaveBeenCalled();
+      expect(hub.syncGroupIds).toEqual([]);
+
+      // Routes outside of sync groups are not concerned.
+      await connect(hub, ['aTree']);
+      expect(createStores.mock.calls).toEqual([['aTree']]);
     });
 
     it('hands the subject of a connection to its server, in a sync group or not', async () => {
@@ -374,8 +400,8 @@ describe('HubRoutes', () => {
     it('does not keep a sync group server that was torn down while being created', async () => {
       let release: () => void = () => undefined;
       const gate = new Promise<void>((resolve) => (release = resolve));
-      hub = new HubRoutes({
-        createStores: async () => {
+      hub = HubRoutes.example({
+        createSyncGroupStores: async () => {
           await gate;
           const io = new IoMem();
           await io.init();
