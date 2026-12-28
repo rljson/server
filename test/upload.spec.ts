@@ -163,6 +163,15 @@ describe('Server with uploads on', () => {
       expect(await serverIo.tableExists('notes')).toBe(true);
     });
 
+    it('accepts the current definition of a table that was extended', async () => {
+      const { hub, serverIo } = await setup();
+      const old = { ...notesCfg, columns: notesCfg.columns.slice(0, 2) };
+      await serverIo.createOrExtendTable({ tableCfg: old });
+      await serverIo.createOrExtendTable({ tableCfg: notesCfg });
+
+      await hub.createOrExtendTable({ tableCfg: notesCfg });
+    });
+
     it('refuses a different definition of a table it has', async () => {
       const { hub } = await setup();
       await hub.createOrExtendTable({ tableCfg: notesCfg });
@@ -175,7 +184,79 @@ describe('Server with uploads on', () => {
     });
   });
 
+  describe('refuses what a store would not survive', () => {
+    it('names of tables that are no plain names', async () => {
+      const { hub } = await setup();
+      for (const key of ['my-table', 'e(a TEXT); --', 'constructor', '']) {
+        await expect(
+          hub.createOrExtendTable({ tableCfg: { ...notesCfg, key } }),
+        ).rejects.toThrow(`"${key}" is not a valid name of a table`);
+      }
+    });
+
+    it('names of columns that are no plain names', async () => {
+      const { hub, serverIo } = await setup();
+      const [first] = notesCfg.columns;
+      for (const key of ['a b', 'toString', '_id']) {
+        const columns = [...notesCfg.columns, { ...first, key }];
+        await expect(
+          hub.createOrExtendTable({ tableCfg: { ...notesCfg, columns } }),
+        ).rejects.toThrow(
+          `"${key}" is not a valid name of a column of "notes"`,
+        );
+      }
+      expect(await serverIo.tableExists('notes')).toBe(false);
+    });
+
+    it('rows of a table that calls itself tableCfgs', async () => {
+      const { hub, serverIo } = await setup();
+      await hub.createOrExtendTable({ tableCfg: notesCfg });
+      const unknown = hsh({ a: 'x', unknown: 1 });
+      await expect(
+        hub.write({
+          data: { notes: { _type: 'tableCfgs', _data: [unknown] } } as any,
+        }),
+      ).rejects.toThrow('Table "notes" does not hold table definitions');
+      expect(await serverIo.rowCount('notes')).toBe(0);
+    });
+  });
+
   describe('gates announced refs', () => {
+    it('answers with the error when the store cannot be read', async () => {
+      const { hub, client, relayed, serverIo } = await setup();
+      await hub.createOrExtendTable({ tableCfg: notesCfg });
+      await hub.write({ data: rows('notes', [note]) as any });
+      const rawTableCfgs = serverIo.rawTableCfgs.bind(serverIo);
+      serverIo.rawTableCfgs = () => Promise.reject(new Error('store down'));
+
+      expect(await client.announce(note._hash)).toEqual({
+        r: note._hash,
+        held: false,
+        error: 'Error: store down',
+      });
+      expect(relayed).toEqual([]);
+
+      serverIo.rawTableCfgs = rawTableCfgs;
+      expect((await client.announce(note._hash)).held).toBe(true);
+    });
+
+    it('tries onRefArrived again when the ref is announced again', async () => {
+      let calls = 0;
+      const { hub, client, relayed } = await setup({
+        upload: {},
+        onRefArrived: () => {
+          if (++calls === 1) throw new Error('archive down');
+        },
+      });
+      await hub.createOrExtendTable({ tableCfg: notesCfg });
+      await hub.write({ data: rows('notes', [note]) as any });
+
+      expect((await client.announce(note._hash)).held).toBe(false);
+      expect((await client.announce(note._hash)).held).toBe(true);
+      expect(calls).toBe(2);
+      expect(relayed).toEqual([note._hash]);
+    });
+
     it('holds back an incomplete ref and names what is missing', async () => {
       const { hub, client, relayed } = await setup();
       await hub.createOrExtendTable({ tableCfg: notesCfg });

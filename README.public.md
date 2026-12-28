@@ -458,19 +458,24 @@ const answer = await client.announce(ref);   // { r, held, missing?, error? }
   land in the server's local store, with their hashes checked. A guard on
   `server.db.events` (`guardUploads`) refuses a write above
   `maxBatchBytes` or `maxBatchRows`, a row above `maxRowBytes` (naming its
-  table and hash), and rows of `tableCfgs`.
+  table and hash), and rows of `tableCfgs` or of a table that calls itself so.
+  Blobs are not limited.
 - **Table definitions** go through `createOrExtendTable`. A table the server
   lacks is created; a table it has keeps its definition, and a different one
-  is refused.
+  is refused. Names of tables and columns must be plain lowerCamelCase and not
+  that of something every object inherits, like `constructor`.
 - **The gate:** a ref a client announces is relayed only once
   `MissingRows` of `@rljson/db` finds nothing missing under it in the local
   store. The sender is answered on `gateEvent(route)` with a `GateAnswer`:
   `{ r, held: true }` once relayed, `{ r, held: false, missing }` with up to
   `maxBatchRows` missing rows, or `{ r, held: false, error }` when
-  `onRefArrived` dropped it. Announce again after sending what is missing.
+  `onRefArrived` dropped it or the store could not be read. Announce again
+  after sending what is missing. The gate holds for every client: a ref whose
+  rows stay on the client is not relayed while uploads are on.
 - Defaults: `maxBatchBytes` and `maxRowBytes` 900 000, `maxBatchRows` 1000.
   A transport limit such as Socket.IO's `maxHttpBufferSize` must be above
   `maxBatchBytes`.
+- Without `upload`, a client may still write into the store, without limits.
 - Who may write at all is not decided here: refuse writes with a hook of
   `server.db.events`.
 

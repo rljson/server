@@ -12,6 +12,11 @@
   local store holds everything under it (`MissingRows`). The sender is
   answered on `gateEvent(route)` with a `GateAnswer`: `held`, the rows
   still `missing`, or the `error` of `onRefArrived`.
+- The guard also refuses names of tables and columns that are not plain
+  lowerCamelCase or belong to every object, like `constructor`, and rows of a
+  table that calls itself `tableCfgs`.
+- An error of the store while a ref is checked is answered as `error`. A ref
+  whose `onRefArrived` failed runs it again when it is announced again.
 - **`Client.announce(ref)`** sends a ref and resolves with that answer.
 - Tests show that a `Client` reads the hub's rows by hash, by a where
   query and its table definitions, also for tables its own store lacks.

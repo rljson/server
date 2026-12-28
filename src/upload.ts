@@ -6,7 +6,7 @@
 
 import { DbEvents, DbHookDecision, DbWriteEvent, MissingRow } from '@rljson/db';
 import { hip } from '@rljson/hash';
-import { TableCfg } from '@rljson/rljson';
+import { isValidFieldName, TableCfg } from '@rljson/rljson';
 
 // .............................................................................
 /**
@@ -119,6 +119,13 @@ const _checkWrite = (
 
   let rows = 0;
   for (const table of event.tables) {
+    // A store checks no columns in a table that calls itself `tableCfgs`
+    if (data[table]!._type === 'tableCfgs') {
+      return {
+        refuse: `Table "${table}" does not hold table definitions`,
+      };
+    }
+
     for (const row of data[table]!._data) {
       rows++;
       const rowBytes = _bytes(row);
@@ -145,14 +152,37 @@ const _checkWrite = (
 
 // .............................................................................
 /**
- * Checks a table definition: a table the store has keeps its definition.
+ * Whether a client may name a table or a column like this. Stores put names
+ * into SQL and use them as keys of objects, so a name is plain lowerCamelCase
+ * and not that of something every object inherits, like `constructor`.
+ * @param name - The name.
+ * @returns True when it may.
+ */
+const _isAllowedName = (name: unknown): boolean =>
+  typeof name === 'string' && isValidFieldName(name) && !(name in {});
+
+// .............................................................................
+/**
+ * Checks a table definition: its names, and that a table the store has keeps
+ * its definition.
  * @param event - The createOrExtendTable.
  * @returns The refusal, or nothing.
  */
-const _checkTableCfg = async (
-  event: DbWriteEvent,
-): Promise<DbHookDecision> => {
+const _checkTableCfg = async (event: DbWriteEvent): Promise<DbHookDecision> => {
   const cfg = event.tableCfg!;
+
+  if (!_isAllowedName(cfg.key)) {
+    return { refuse: `"${cfg.key}" is not a valid name of a table` };
+  }
+  for (const { key } of cfg.columns) {
+    // `_hash` is the one column every table has
+    if (key !== '_hash' && !_isAllowedName(key)) {
+      return {
+        refuse: `"${key}" is not a valid name of a column of "${cfg.key}"`,
+      };
+    }
+  }
+
   const existing = (await event.io.rawTableCfgs()).filter(
     (other) => other.key === cfg.key,
   );

@@ -5,7 +5,13 @@
 // found in the LICENSE file in the root of this package.
 
 import { Bs, BsMem, BsMulti, BsMultiBs, BsPeer, BsServer } from '@rljson/bs';
-import { Db, DbEvents, MissingRows, stateBeaconEvent } from '@rljson/db';
+import {
+  Db,
+  DbEvents,
+  MissingRow,
+  MissingRows,
+  stateBeaconEvent,
+} from '@rljson/db';
 import {
   Io,
   IoMem,
@@ -1319,10 +1325,26 @@ export class Server extends BaseNode {
         // store holds everything under it. The sender is told what is
         // missing and announces again after sending it.
         if (this._missingRows) {
-          const missing = await this._missingRows.of(
-            ref,
-            this._upload!.maxBatchRows,
-          );
+          let missing: MissingRow[];
+          try {
+            missing = await this._missingRows.of(
+              ref,
+              this._upload!.maxBatchRows,
+            );
+          } catch (err) {
+            this._logger.error(
+              'Server.Multicast',
+              'The store cannot be read; ref held back',
+              err,
+              { ref, from: clientIdA },
+            );
+            this._answerGate(downA, {
+              r: ref,
+              held: false,
+              error: String(err),
+            });
+            return;
+          }
           if (missing.length > 0) {
             this._logger.warn('Server.Multicast', 'Incomplete ref held back', {
               ref,
@@ -1436,6 +1458,11 @@ export class Server extends BaseNode {
                 ...this._syncGroupTag,
               },
             );
+            // Not relayed: announced again, it must not count as a duplicate
+            if (this._upload) {
+              this._multicastedRefsCurrent.delete(ref);
+              this._multicastedRefsPrevious.delete(ref);
+            }
             this._answerGate(downA, {
               r: ref,
               held: false,
