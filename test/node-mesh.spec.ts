@@ -52,6 +52,9 @@ const hubOptions: Omit<HubRoutesOptions, 'logger'> = {
   createStores: openStores,
 };
 
+/** The socket a connector takes. */
+type ConnectorSocket = ConstructorParameters<typeof Connector>[2];
+
 /** The agent of a mesh member: a connector for the route's refs. */
 interface MeshAgent {
   connector: Connector;
@@ -119,7 +122,7 @@ describe('Nodes over real Socket.IO', () => {
       treeKey,
       openStores,
       createAgent: async ({ client, socket, route }) => {
-        const connector = new Connector(new Db(client.io!), route, socket);
+        const connector = new Connector(new Db(client.io!), route, socket as ConnectorSocket);
         return { connector, stop: () => connector.tearDown() } as MeshAgent;
       },
     });
@@ -296,6 +299,7 @@ describe('Nodes over real Socket.IO', () => {
     const hub = await startNode(undefined, false, {
       members: [],
       syncGroups: {
+        createStores: openStores,
         authorizeSubscription: (subject) =>
           allowed.has(subject.user as string) || {
             allowed: false,
@@ -341,6 +345,58 @@ describe('Nodes over real Socket.IO', () => {
   });
 
   // ...........................................................................
+  it.each([
+    ['in the handshake', true],
+    ['on arrival, on a transport with a boolean check', false],
+  ])(
+    'tells a member of a sync group it was refused %s, and does not ask again',
+    async (_how, verdicts) => {
+      ports = new SocketIoPorts({ verdicts });
+      const authorizeSubscription = vi.fn(() => ({
+        allowed: false,
+        reason: 'not a member of groupA',
+      }));
+      const hub = await startNode(undefined, false, {
+        members: [],
+        syncGroups: { createStores: openStores, authorizeSubscription },
+      });
+      const member = new ClientRoute({
+        treeKey,
+        openStores,
+        syncGroup: { syncGroupId: 'groupA', subject: { user: 'bob' } },
+      });
+      const other = await startNode(member, false);
+      const refusals: unknown[] = [];
+      other.on('sync-group-refused', (r) => refusals.push(r));
+      cloud.assignedHub = hub.nodeId!;
+
+      const refusal = {
+        reason: 'not a member of groupA',
+        syncGroupId: 'groupA',
+        treeKey,
+      };
+      await vi.waitFor(() => expect(refusals[0]).toEqual(refusal), {
+        timeout: 5000,
+      });
+      // Let the start end. Without acceptVerdicts, the Io layer may reopen
+      // the connection the hub cut while the start ran: checked twice.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const checks = authorizeSubscription.mock.calls.length;
+      expect(checks).toBeLessThanOrEqual(verdicts ? 1 : 2);
+
+      // Several retry periods: nobody asks the hub again.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(authorizeSubscription).toHaveBeenCalledTimes(checks);
+      expect(new Set(refusals.map((r) => JSON.stringify(r)))).toEqual(
+        new Set([JSON.stringify(refusal)]),
+      );
+      expect(hub.hubRoutes!.server(treeKey, 'groupA')?.clients.size ?? 0).toBe(
+        0,
+      );
+    },
+  );
+
+  // ...........................................................................
   it('serves peers from a route that runs in a worker, through its channel', async () => {
     const workers: { stop: () => Promise<void> }[] = [];
     const workerMember = new WorkerRoute({
@@ -375,7 +431,11 @@ describe('Nodes over real Socket.IO', () => {
           ownsStores: false,
         });
         await client.init();
-        const connector = new Connector(new Db(client.io!), context.route, socket);
+        const connector = new Connector(
+          new Db(client.io!),
+          context.route,
+          socket as ConnectorSocket,
+        );
         let exit: () => void = () => undefined;
         const exited = new Promise<void>((resolve) => (exit = resolve));
         const worker = {

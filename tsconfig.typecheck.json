@@ -1,0 +1,19 @@
+{
+  // Type-checks the tests that use the public types of the node and the hub,
+  // through vitest's typecheck (vitest.config.mts). tsconfig.json keeps
+  // rootDir src for the build and checks src only.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "declaration": false,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "./src/",
+    "./test/**/*.test-d.ts",
+    "./test/helpers/node-network.ts",
+    "./test/hub-routes.spec.ts",
+    "./test/node.spec.ts",
+    "./test/node-mesh.spec.ts"
+  ]
+}

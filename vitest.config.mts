@@ -23,6 +23,13 @@ export default defineConfig(({ mode }) => {
       include: ['**/test/**/*.spec.ts', '**/test/**/*.test.ts'],
 
       reporters: ['default'],
+      // Type tests of the public types, and the type check of the tests that
+      // use them: tsc over tsconfig.typecheck.json, which may include tests.
+      typecheck: {
+        enabled: true,
+        tsconfig: './tsconfig.typecheck.json',
+        include: ['test/**/*.test-d.ts'],
+      },
       coverage: {
         enabled: true,
         provider: 'v8', // "istanbul" or "v8"

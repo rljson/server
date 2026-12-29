@@ -34,16 +34,24 @@ export interface HubRoutesOptions {
   treeKeys?: string[];
 
   /**
-   * Creates the stores of one route's server, ready to use — tables a route
-   * needs from the start included. Called once per route, and once per route
-   * of every sync group: a sync group never shares stores with another one,
-   * nor with the routes outside of sync groups.
+   * Creates the stores of one route's server outside of sync groups, ready to
+   * use — tables a route needs from the start included. Called once per
+   * route; never for a server of a sync group.
    * @param treeKey - The route's tree key.
-   * @param syncGroupId - The sync group; only passed for a server of one.
    */
-  createStores: (
+  createStores: (treeKey: string) => Promise<HubRouteStores>;
+
+  /**
+   * Creates the stores of one route's server of one sync group, ready to use.
+   * Called once per route of every sync group: a sync group never shares
+   * stores with another one, nor with the routes outside of sync groups.
+   * Without it, the hub refuses to create a server of a sync group.
+   * @param treeKey - The route's tree key.
+   * @param syncGroupId - The sync group.
+   */
+  createSyncGroupStores?: (
     treeKey: string,
-    syncGroupId?: string,
+    syncGroupId: string,
   ) => Promise<HubRouteStores>;
 
   /**
@@ -93,8 +101,9 @@ export interface HubSocketOptions {
  *
  * **Sync groups.** A connection that names a sync group reaches that sync
  * group's server of its route, and nothing else: every sync group gets a
- * server per route, with stores of its own, created on its first connection.
- * Sync groups are separated by their servers, never inside one server.
+ * server per route, with stores of its own from `createSyncGroupStores`,
+ * created on its first connection. Sync groups are separated by their
+ * servers, never inside one server.
  */
 export class HubRoutes {
   private readonly _servers = new Map<string, Server>();
@@ -121,13 +130,15 @@ export class HubRoutes {
    * @returns The hub, not yet initialized.
    */
   static example(options: Partial<HubRoutesOptions> = {}): HubRoutes {
+    const createStores = async () => {
+      const io = new IoMem();
+      await io.init();
+      await io.isReady();
+      return { io, bs: new BsMem() };
+    };
     return new HubRoutes({
-      createStores: async () => {
-        const io = new IoMem();
-        await io.init();
-        await io.isReady();
-        return { io, bs: new BsMem() };
-      },
+      createStores,
+      createSyncGroupStores: createStores,
       ...options,
     });
   }
@@ -331,7 +342,7 @@ export class HubRoutes {
     // Called without a sync group exactly as before sync groups existed.
     const inGroup = syncGroupId !== undefined;
     const { io, bs } = inGroup
-      ? await this._options.createStores(treeKey, syncGroupId)
+      ? await this._syncGroupStores(treeKey, syncGroupId)
       : await this._options.createStores(treeKey);
     const options =
       (inGroup
@@ -363,6 +374,28 @@ export class HubRoutes {
       ...(inGroup ? { syncGroupId } : {}),
     });
     return server;
+  }
+
+  // ...........................................................................
+  /**
+   * The stores of a route's server of a sync group — never those of the
+   * hub's own `createStores`, which knows nothing of sync groups.
+   * @param treeKey - The route's tree key.
+   * @param syncGroupId - The sync group.
+   * @returns The stores.
+   */
+  private _syncGroupStores(
+    treeKey: string,
+    syncGroupId: string,
+  ): Promise<HubRouteStores> {
+    const create = this._options.createSyncGroupStores;
+    if (!create) {
+      throw new Error(
+        `No store factory for sync groups (createSyncGroupStores): ` +
+          `cannot create route ${treeKey} of sync group ${syncGroupId}`,
+      );
+    }
+    return create(treeKey, syncGroupId);
   }
 
   // ...........................................................................

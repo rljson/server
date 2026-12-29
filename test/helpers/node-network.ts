@@ -18,6 +18,7 @@ import { AddressInfo } from 'node:net';
 import { Server as SocketIoServer } from 'socket.io';
 import { io as socketIoClient, Socket as ClientSocket } from 'socket.io-client';
 
+import { SubscriptionRefusedError } from '../../src/node.ts';
 import type {
   ConnectRoute,
   ConnectRouteOptions,
@@ -124,11 +125,47 @@ export const verdictOf = (answer: boolean | PortVerdict): PortVerdict =>
   typeof answer === 'boolean' ? { allowed: answer } : answer;
 
 // .............................................................................
+/** How a test transport takes the node's check. */
+export interface PortsOptions {
+  /**
+   * True (default): the transport has `acceptVerdicts`, awaits verdicts and
+   * refuses a subscription in the handshake, so the connecting side throws a
+   * `SubscriptionRefusedError`. False: it has only `accept`, typed as before
+   * sync groups, and the node decides on subscriptions when they arrive.
+   */
+  verdicts?: boolean;
+}
+
+/**
+ * A transport's way to take the node's check, as the options say.
+ * @param options - The options of the ports.
+ * @param setCheck - Keeps the check.
+ * @returns `accept`, and `acceptVerdicts` unless switched off.
+ */
+const acceptFor = (
+  options: PortsOptions,
+  setCheck: (check: PortCheck) => void,
+): Pick<PortTransport, 'accept' | 'acceptVerdicts'> => {
+  // Typed exactly as a transport written before sync groups.
+  const accept = (check: (handshake: PortHandshake) => boolean) =>
+    setCheck(check);
+  return options.verdicts === false
+    ? { accept }
+    : { accept, acceptVerdicts: (check: PortCheck) => setCheck(check) };
+};
+
+// .............................................................................
 /**
  * Ports in memory: every node's port is an entry here, and a connection is a
  * socket pair. Fast, and enough for everything but the wire.
  */
 export class InProcessPorts {
+  /**
+   * Ports in memory.
+   * @param _options - How the transports take the node's check.
+   */
+  constructor(private readonly _options: PortsOptions = {}) {}
+
   private readonly _ports = new Map<
     number,
     {
@@ -149,7 +186,7 @@ export class InProcessPorts {
     } = {};
     this._ports.set(port, entry);
     const transport: PortTransport = {
-      accept: (check) => (entry.check = check),
+      ...acceptFor(this._options, (check) => (entry.check = check)),
       onConnection: (handler) => (entry.handler = handler),
       close: async () => {
         this._ports.delete(port);
@@ -159,8 +196,8 @@ export class InProcessPorts {
   };
 
   /**
-   * Connects to a port; rejects like a refused or failed connect, with the
-   * reason of a refusal that has one.
+   * Connects to a port; rejects like a refused or failed connect — with a
+   * `SubscriptionRefusedError` for a verdict that refuses.
    * @param address - `ip:port`.
    * @param handshake - What the connection says about itself.
    * @returns The client side.
@@ -170,15 +207,16 @@ export class InProcessPorts {
     const entry = this._ports.get(port);
     // Only a promise is awaited: any other answer decides at once.
     const answer = entry ? (entry.check?.(handshake) ?? true) : false;
-    const verdict = verdictOf(
-      answer instanceof Promise ? await answer : answer,
-    );
-    const ok = !!entry && verdict.allowed;
+    const decided = answer instanceof Promise ? await answer : answer;
+    const ok = !!entry && verdictOf(decided).allowed;
     this.log.push({ port, handshake, ok });
     if (!entry) throw new Error(`ECONNREFUSED ${address}`);
     if (!ok) {
-      const reason = verdict.reason === undefined ? '' : `: ${verdict.reason}`;
-      throw new Error(`refused ${address}${reason}`);
+      // A verdict that refuses refuses the subscription; `false` does not.
+      if (typeof decided === 'object') {
+        throw new SubscriptionRefusedError(decided.reason as string);
+      }
+      throw new Error(`refused ${address}`);
     }
     const [serverSide, clientSide] = createSocketPair();
     serverSide.connect();
@@ -203,6 +241,12 @@ export class InProcessPorts {
  * and client sockets that name their route in the handshake.
  */
 export class SocketIoPorts {
+  /**
+   * Ports over Socket.IO.
+   * @param _options - How the transports take the node's check.
+   */
+  constructor(private readonly _options: PortsOptions = {}) {}
+
   private readonly _clients: ClientSocket[] = [];
 
   /**
@@ -231,11 +275,14 @@ export class SocketIoPorts {
       ...(auth.subject !== undefined ? { subject: auth.subject as Json } : {}),
     });
     ioServer.use(async (socket, next) => {
-      const verdict = verdictOf(
-        await check(handshakeOf(socket.handshake.auth)),
-      );
-      if (verdict.allowed) next();
-      else next(new Error(verdict.reason ?? 'Not accepted'));
+      const decided = await check(handshakeOf(socket.handshake.auth));
+      if (verdictOf(decided).allowed) next();
+      else if (typeof decided === 'object') {
+        // A refused subscription: the reason, marked for the client.
+        const error = new Error(decided.reason) as Error & { data: unknown };
+        error.data = { refused: true };
+        next(error);
+      } else next(new Error('Not accepted'));
     });
     const served = { rows: 0, blobs: 0 };
     this.hubServed.set(port, served);
@@ -261,7 +308,7 @@ export class SocketIoPorts {
       httpServer.listen(port, '127.0.0.1', resolve),
     );
     return {
-      accept: (c) => (check = c),
+      ...acceptFor(this._options, (c) => (check = c)),
       onConnection: (h) => (handler = h),
       close: async () => {
         ioServer.disconnectSockets(true);
@@ -293,7 +340,10 @@ export class SocketIoPorts {
       socket.once('connect', () => resolve());
       socket.once('connect_error', (error) => {
         socket.disconnect();
-        reject(error);
+        const { data } = error as Error & { data?: { refused?: boolean } };
+        reject(
+          data?.refused ? new SubscriptionRefusedError(error.message) : error,
+        );
       });
       signal.addEventListener('abort', () => {
         socket.disconnect();

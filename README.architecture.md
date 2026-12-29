@@ -110,7 +110,8 @@ With a single multiplexed socket (`ioUp === ioDown`) this is transparent. When t
 2. **Members follow the hub.** On a role, hub or topology change — after
    `reconnectDelayMs`, one move at a time — every member stops and starts on
    the elected hub's address: `127.0.0.1:<port>` while this node is hub. A
-   member whose start fails is started again after `retryMs`; a drift check
+   member whose start fails is started again after `retryMs` — unless the
+   hub refused its sync group subscription (see Sync groups); a drift check
    (`driftCheckMs`) catches a missed event; a move to a hub that moved on is
    aborted, members still connecting give up at once.
 3. **The store owner serves.** A peer connection goes to the member of its
@@ -133,16 +134,22 @@ A sync group is a set of clients that share a route's data with each other
 and with nobody else.
 
 ```text
-port check (PortTransport.accept)
+port check — PortTransport.acceptVerdicts(check) if the transport has it,
+             else PortTransport.accept(check) with the synchronous part only
   peer                         → true (not checked)
   not hub                      → false
   no syncGroups configured     → true, or { allowed: false, 'sync groups are not enabled' }
   syncGroups configured        → no group / no subject / not one route → refused
                                  else authorizeSubscription(subject, syncGroupId, treeKey)
+                                 (accept only: true here, asked on arrival)
+                │ allowed
+                ▼
+on arrival: the same check again, awaited for a sync group connection
                 │ allowed
                 ▼
 HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
-  └─ server (syncGroupId, treeKey) ── stores of its own, ServerOptions.syncGroupId
+  └─ server (syncGroupId, treeKey) ── stores from syncGroups.createStores,
+       │                               ServerOptions.syncGroupId
        └─ IoServer on server.db.ioFor({ peer, subject })
 ```
 
@@ -153,23 +160,38 @@ HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
    ACK counts every client, and a read cascades through every client's
    `IoPeer` in `_ioMulti`. A sync group therefore gets a `Server` of its own
    for each route (`HubRoutes`, keyed by sync group and tree key), with
-   stores from `createStores(treeKey, syncGroupId)`. The legacy map and the
-   `tenantId` path stay as they were.
-2. **The verdict travels with the refusal.** The port check answers a
-   boolean as before for everything outside of sync groups — a transport that
-   only tests truth keeps working — and a `PortVerdict { allowed, reason? }`,
-   possibly a promise, for sync group connections. A transport that awaits it
-   refuses in the handshake with the reason in its connect error. The node
-   decides again when a connection arrives, because a transport may have let
-   a verdict through as truthy; a refusal there, and every cut of
-   `recheckSubscriptions()`, sends `syncGroupEvents.refused` with the reason
-   before the disconnect.
+   stores from `SyncGroupsConfig.createStores(treeKey, syncGroupId)` —
+   `HubRoutesOptions.createSyncGroupStores` for a hub on its own. That
+   factory is required in sync group mode, and the hub's own
+   `createStores(treeKey)` is never asked for a server of a sync group: a
+   factory that does not know sync groups would hand every sync group of a
+   route the same stores without a word. The legacy map and the `tenantId`
+   path stay as they were.
+2. **The verdict travels with the refusal.** `PortTransport.accept` keeps
+   its boolean check, so a transport written before sync groups still
+   compiles and works; it gets the synchronous part of the check only. A
+   transport with the optional `acceptVerdicts` gets the full `PortCheck`:
+   a boolean outside of sync groups, a `PortVerdict { allowed, reason? }`,
+   possibly a promise, for sync group connections. It awaits the verdict and
+   refuses in the handshake with the reason in its connect error, marked so
+   the connecting side throws `SubscriptionRefusedError`. The node decides
+   again when a connection arrives — always for a transport with `accept`
+   only; a refusal there, and every cut of `recheckSubscriptions()`, sends
+   `syncGroupEvents.refused` with the reason before the disconnect.
 3. **Members subscribe one connection per sync group.** `RouteMember.syncGroup`
    carries `{ syncGroupId, subject }` into the member context and the
    `connectHub` options; the node keys members by `Node.memberKey(treeKey,
    syncGroupId)`, so one node can take part in a route in several sync
    groups. A member's peer reads name its sync group, so a peer reaches the
    member of the same sync group.
+   **A refused member waits.** A start that the hub refused — in the
+   handshake (`member.start` rejects with `SubscriptionRefusedError`) or on
+   the connection the start opened (`syncGroupEvents.refused` arrived before
+   the start failed) — emits `sync-group-refused` and is not retried after
+   `retryMs`: every retry would ask `authorizeSubscription` again, for as
+   long as the node runs, and be refused again. The member starts again on
+   the next hub change, or on `node.restartMember()`. Ordinary connect
+   errors are retried as before.
 4. **Recheck.** The node keeps every sync group connection with its subject
    from the moment it arrives — before the arrival check and the hub's
    `addSocket`, the two awaits of its setup — and drops it on its
@@ -185,10 +207,13 @@ HubRoutes.addSocket(socket, [treeKey], { syncGroupId, subject })
    as its third argument, so an app can refuse routes it does not serve: a
    subject cannot make the hub create servers for invented routes.
 
-**Open (not in this package yet):**
+**Open (not in this package yet) — sync groups are not access control yet.**
+They separate the hub's servers; they do not keep anybody from reading:
 
-- Peer reads are not checked: `PeerReadServer` serves every peer that names a
-  route, in sync group mode as well.
+- Peer reads are not checked: `servePeer` answers in every role and state,
+  so whoever reaches a node's port reads any member's local stores with
+  `peerRead: true`, a tree key and a `syncGroupId` — in sync group mode as
+  well.
 - The subject is not verified: the node trusts what the handshake carries.
   The transport has to verify it, e.g. as a signed token.
 - One connection subscribes to one sync group; bundling several sync groups
